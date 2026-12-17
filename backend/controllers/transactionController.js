@@ -1,0 +1,303 @@
+const mongoose = require('mongoose');
+const Transaction = require('../models/transaction');
+
+const TYPES = new Set(['income', 'expenditure', 'collect', 'pay']);
+const MODES = new Set(['UPI', 'Cash', 'Cheque']);
+const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+const isValidDate = (value) => {
+  if (typeof value !== 'string' || !datePattern.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+};
+const parsePaise = (value) => {
+  const raw = String(value ?? '').trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(raw)) return null;
+  const [whole, fraction = ''] = raw.split('.');
+  const paise = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
+  return Number.isSafeInteger(paise) && paise > 0 ? paise : null;
+};
+const normalizePhone = (value = '') => {
+  const digits = String(value).replace(/\D/g, '');
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+const serialize = (item) => ({
+  id: String(item._id),
+  idempotencyKey: item.idempotencyKey,
+  type: item.type,
+  name: item.name,
+  phone: item.phone,
+  amount: item.amountPaise / 100,
+  remainingAmount: item.remainingPaise / 100,
+  paymentMode: item.paymentMode,
+  category: item.category,
+  date: item.date,
+  time: item.time,
+  dueDate: item.dueDate,
+  status: item.status,
+  remindMe: item.remindMe,
+  note: item.note,
+  settlements: item.settlements.map((settlement) => ({
+    id: String(settlement._id),
+    amount: settlement.amountPaise / 100,
+    date: settlement.date,
+    paymentMode: settlement.paymentMode,
+    note: settlement.note,
+  })),
+  deletedAt: item.deletedAt || null,
+  createdAt: item.createdAt,
+  updatedAt: item.updatedAt,
+});
+const sendError = (res, status, message) => res.status(status).json({ success: false, message });
+
+const listTransactions = async (req, res, next) => {
+  try {
+    const limit = Math.min(40, Math.max(1, Number(req.query.limit) || 40));
+    const query = { userId: req.user._id, deletedAt: null };
+    if ((req.query.from && !isValidDate(String(req.query.from))) || (req.query.to && !isValidDate(String(req.query.to)))) {
+      return sendError(res, 400, 'Date filters must be valid ISO dates.');
+    }
+    if (req.query.type && !TYPES.has(req.query.type)) return sendError(res, 400, 'Invalid transaction type.');
+    if (req.query.status && !['pending', 'settled', 'completed'].includes(req.query.status)) return sendError(res, 400, 'Invalid transaction status.');
+    if (req.query.paymentMode && !MODES.has(req.query.paymentMode)) return sendError(res, 400, 'Invalid payment mode.');
+    if (req.query.sort && !['amount_asc', 'amount_desc', 'date_asc', 'name_asc'].includes(req.query.sort)) return sendError(res, 400, 'Invalid sort order.');
+    if (req.query.type && TYPES.has(req.query.type)) query.type = req.query.type;
+    if (['pending', 'settled', 'completed'].includes(req.query.status)) query.status = req.query.status;
+    if (MODES.has(req.query.paymentMode)) query.paymentMode = req.query.paymentMode;
+    if (req.query.from && datePattern.test(req.query.from)) query.date = { ...query.date, $gte: req.query.from };
+    if (req.query.to && datePattern.test(req.query.to)) query.date = { ...query.date, $lte: req.query.to };
+    if (req.query.phone) query.phoneKey = normalizePhone(req.query.phone);
+    if (req.query.search) {
+      const search = String(req.query.search).trim().slice(0, 100);
+      if (search) {
+        const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        query.$or = [
+          { name: { $regex: escaped, $options: 'i' } },
+          { phone: { $regex: escaped, $options: 'i' } },
+          { note: { $regex: escaped, $options: 'i' } },
+          { category: { $regex: escaped, $options: 'i' } },
+        ];
+      }
+    }
+    if (req.query.cursor) {
+      let cursor;
+      try { cursor = JSON.parse(Buffer.from(String(req.query.cursor), 'base64url').toString()); } catch {
+        return sendError(res, 400, 'Invalid page cursor.');
+      }
+      if (!mongoose.isValidObjectId(cursor.id)) {
+        return sendError(res, 400, 'Invalid page cursor.');
+      }
+      if (req.query.sort === 'amount_asc' || req.query.sort === 'amount_desc') {
+        if (!Number.isSafeInteger(cursor.amountPaise)) return sendError(res, 400, 'Invalid page cursor.');
+        const operator = req.query.sort === 'amount_asc' ? '$gt' : '$lt';
+        query.$and = [{ $or: [
+          { amountPaise: { [operator]: cursor.amountPaise } },
+          { amountPaise: cursor.amountPaise, _id: { [operator]: cursor.id } },
+        ] }];
+      } else if (req.query.sort === 'name_asc') {
+        if (typeof cursor.name !== 'string') return sendError(res, 400, 'Invalid page cursor.');
+        query.$and = [{ $or: [
+          { name: { $gt: cursor.name } },
+          { name: cursor.name, _id: { $gt: cursor.id } },
+        ] }];
+      } else if (req.query.sort === 'date_asc') {
+        if (!isValidDate(cursor.date) || !Number.isFinite(cursor.createdAt)) {
+          return sendError(res, 400, 'Invalid page cursor.');
+        }
+        query.$and = [{
+          $or: [
+            { date: { $gt: cursor.date } },
+            { date: cursor.date, createdAt: { $gt: new Date(cursor.createdAt) } },
+            { date: cursor.date, createdAt: new Date(cursor.createdAt), _id: { $gt: cursor.id } },
+          ],
+        }];
+      } else {
+        if (!isValidDate(cursor.date) || !Number.isFinite(cursor.createdAt)) {
+          return sendError(res, 400, 'Invalid page cursor.');
+        }
+        query.$and = [{
+          $or: [
+            { date: { $lt: cursor.date } },
+            { date: cursor.date, createdAt: { $lt: new Date(cursor.createdAt) } },
+            { date: cursor.date, createdAt: new Date(cursor.createdAt), _id: { $lt: cursor.id } },
+          ],
+        }];
+      }
+    }
+    const sort = req.query.sort === 'amount_asc' ? { amountPaise: 1, _id: 1 } :
+      req.query.sort === 'amount_desc' ? { amountPaise: -1, _id: -1 } :
+        req.query.sort === 'date_asc' ? { date: 1, createdAt: 1, _id: 1 } :
+          req.query.sort === 'name_asc' ? { name: 1, _id: 1 } : { date: -1, createdAt: -1, _id: -1 };
+    let rowsQuery = Transaction.find(query).sort(sort);
+    if (req.query.sort === 'name_asc') rowsQuery = rowsQuery.collation({ locale: 'en', strength: 2 });
+    const rows = await rowsQuery.limit(limit + 1).lean();
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const last = pageRows[pageRows.length - 1];
+    const cursorValue = req.query.sort === 'amount_asc' || req.query.sort === 'amount_desc'
+      ? { amountPaise: last?.amountPaise, id: last && String(last._id) }
+      : req.query.sort === 'name_asc'
+        ? { name: last?.name || '', id: last && String(last._id) }
+        : { date: last?.date, createdAt: last?.createdAt?.getTime(), id: last && String(last._id) };
+    const nextCursor = hasMore && last
+      ? Buffer.from(JSON.stringify(cursorValue)).toString('base64url')
+      : null;
+    const accountFilter = { userId: req.user._id, deletedAt: null };
+    const [summaryRows, totalCount] = await Promise.all([
+      Transaction.aggregate([
+      { $match: accountFilter },
+      { $group: {
+        _id: '$type',
+        total: { $sum: { $cond: [{ $in: ['$type', ['collect', 'pay']] }, '$remainingPaise', '$amountPaise'] } },
+        pendingCount: { $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] } },
+      } },
+      ]),
+      Transaction.countDocuments(accountFilter),
+    ]);
+    const summary = Object.fromEntries((summaryRows || []).map((row) => [row._id, row.total / 100]));
+    const pendingCounts = Object.fromEntries((summaryRows || []).map((row) => [row._id, row.pendingCount || 0]));
+    res.json({
+      success: true,
+      records: pageRows.map((row) => serialize({ ...row, settlements: row.settlements || [] })),
+      nextCursor,
+      totalCount,
+      pendingCounts: Object.fromEntries([...TYPES].map((type) => [type, pendingCounts[type] || 0])),
+      summary: Object.fromEntries([...TYPES].map((type) => [type, summary[type] || 0])),
+    });
+  } catch (error) { next(error); }
+};
+
+const createTransaction = async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const amountPaise = parsePaise(body.amount);
+    const date = String(body.date || '');
+    if (!TYPES.has(body.type) || !amountPaise || typeof body.name !== 'string' || !body.name.trim() ||
+      !isValidDate(date) || !MODES.has(body.paymentMode)) {
+      return sendError(res, 400, 'Provide a valid type, name, positive amount, date, and payment mode.');
+    }
+    if ((body.type === 'collect' || body.type === 'pay') && body.dueDate && !isValidDate(body.dueDate)) {
+      return sendError(res, 400, 'Due date must be a valid ISO date.');
+    }
+    const idempotencyKey = String(body.idempotencyKey || '').slice(0, 80);
+    if (idempotencyKey.length < 16) return sendError(res, 400, 'A valid idempotency key is required.');
+    const values = {
+      userId: req.user._id,
+      idempotencyKey,
+      type: body.type,
+      name: String(body.name).trim().slice(0, 120),
+      phone: String(body.phone || '').trim().slice(0, 30),
+      phoneKey: normalizePhone(body.phone),
+      amountPaise,
+      remainingPaise: amountPaise,
+      paymentMode: body.paymentMode,
+      category: String(body.category || '').trim().slice(0, 80),
+      date,
+      time: body.time || '',
+      dueDate: body.dueDate || '',
+      status: body.type === 'collect' || body.type === 'pay' ? 'pending' : 'completed',
+      remindMe: body.remindMe === true,
+      note: String(body.note || '').trim().slice(0, 1000),
+    };
+    const transaction = await Transaction.findOneAndUpdate(
+      { userId: req.user._id, idempotencyKey },
+      { $setOnInsert: values },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+    );
+    res.status(201).json({ success: true, record: serialize(transaction) });
+  } catch (error) {
+    if (error.code === 11000) return sendError(res, 409, 'This transaction was already submitted.');
+    next(error);
+  }
+};
+
+const settleTransaction = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
+    const amountPaise = parsePaise(req.body?.amount);
+    const date = String(req.body?.date || new Date().toISOString().slice(0, 10));
+    const paymentMode = req.body?.paymentMode || 'UPI';
+    if (!amountPaise || !isValidDate(date) || !MODES.has(paymentMode)) {
+      return sendError(res, 400, 'Provide a valid settlement amount, date, and payment mode.');
+    }
+    const item = await Transaction.findOne({ _id: req.params.id, userId: req.user._id, deletedAt: null });
+    if (!item || !['collect', 'pay'].includes(item.type)) return sendError(res, 404, 'Open balance not found.');
+    if (amountPaise > item.remainingPaise) return sendError(res, 400, 'Settlement cannot exceed the remaining balance.');
+    const wasUpdated = await Transaction.findOneAndUpdate(
+      { _id: item._id, userId: req.user._id, remainingPaise: item.remainingPaise, status: 'pending', deletedAt: null },
+      {
+        $inc: { remainingPaise: -amountPaise },
+        $push: { settlements: { amountPaise, date, paymentMode, note: String(req.body?.note || '').slice(0, 500) } },
+        $set: { status: amountPaise === item.remainingPaise ? 'settled' : 'pending' },
+      },
+      { new: true, runValidators: true }
+    );
+    if (!wasUpdated) return sendError(res, 409, 'This balance changed. Refresh and retry the settlement.');
+    res.json({ success: true, record: serialize(wasUpdated) });
+  } catch (error) { next(error); }
+};
+
+const deleteTransaction = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
+    const deleted = await Transaction.findOneAndUpdate(
+      { _id: req.params.id, userId: req.user._id, deletedAt: null },
+      { deletedAt: new Date() },
+      { new: true }
+    );
+    if (!deleted) return sendError(res, 404, 'Transaction not found.');
+    res.json({ success: true });
+  } catch (error) { next(error); }
+};
+
+const restoreTransaction = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
+    const restored = await Transaction.findOneAndUpdate(
+      { _id: req.params.id, userId: req.user._id, deletedAt: { $gte: new Date(Date.now() - 30 * 86400000) } },
+      { deletedAt: null },
+      { new: true }
+    );
+    if (!restored) return sendError(res, 404, 'Transaction is no longer available to restore.');
+    res.json({ success: true, record: serialize(restored) });
+  } catch (error) { next(error); }
+};
+
+const listTrash = async (req, res, next) => {
+  try {
+    const recoveryStart = new Date(Date.now() - 30 * 86400000);
+    const records = await Transaction.find({
+      userId: req.user._id,
+      deletedAt: { $gte: recoveryStart },
+    }).sort({ deletedAt: -1 }).limit(100).lean();
+    res.json({
+      success: true,
+      records: records.map((row) => serialize({ ...row, settlements: row.settlements || [] })),
+    });
+  } catch (error) { next(error); }
+};
+
+const permanentlyDeleteTransaction = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
+    const deleted = await Transaction.findOneAndDelete({
+      _id: req.params.id,
+      userId: req.user._id,
+      deletedAt: { $ne: null },
+    });
+    if (!deleted) return sendError(res, 404, 'Deleted transaction not found.');
+    res.json({ success: true });
+  } catch (error) { next(error); }
+};
+
+module.exports = {
+  listTransactions,
+  createTransaction,
+  settleTransaction,
+  deleteTransaction,
+  restoreTransaction,
+  listTrash,
+  permanentlyDeleteTransaction,
+  parsePaise,
+  normalizePhone,
+  isValidDate,
+};

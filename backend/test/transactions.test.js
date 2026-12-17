@@ -1,0 +1,76 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Transaction = require('../models/transaction');
+const { isValidDate, listTransactions, normalizePhone, parsePaise } = require('../controllers/transactionController');
+
+test('money amounts convert to exact paise and reject invalid precision', () => {
+  assert.equal(parsePaise('0.01'), 1);
+  assert.equal(parsePaise('1234.50'), 123450);
+  assert.equal(parsePaise('100'), 10000);
+  assert.equal(parsePaise('0'), null);
+  assert.equal(parsePaise('-1'), null);
+  assert.equal(parsePaise('1.234'), null);
+  assert.equal(parsePaise('not money'), null);
+});
+
+test('Indian mobile variants normalize to one ten-digit phone key', () => {
+  assert.equal(normalizePhone('+91 98765-43210'), '9876543210');
+  assert.equal(normalizePhone('09876543210'), '9876543210');
+  assert.equal(normalizePhone('98765 43210'), '9876543210');
+});
+
+test('transaction dates reject impossible calendar dates', () => {
+  assert.equal(isValidDate('2024-02-29'), true);
+  assert.equal(isValidDate('2025-02-29'), false);
+  assert.equal(isValidDate('2025-13-01'), false);
+  assert.equal(isValidDate('2025-04-31'), false);
+});
+
+test('transaction listing applies payment mode and stable case-insensitive name cursors', async () => {
+  const originals = {
+    find: Transaction.find,
+    aggregate: Transaction.aggregate,
+    countDocuments: Transaction.countDocuments,
+  };
+  const cursorId = '507f1f77bcf86cd799439011';
+  const cursor = Buffer.from(JSON.stringify({ name: 'Alice', id: cursorId })).toString('base64url');
+  let filter;
+  let sort;
+  let collation;
+  Transaction.find = (query) => {
+    filter = query;
+    return {
+      sort(value) { sort = value; return this; },
+      collation(value) { collation = value; return this; },
+      limit() { return this; },
+      lean: async () => [],
+    };
+  };
+  Transaction.aggregate = async () => [];
+  Transaction.countDocuments = async () => 0;
+  const response = {
+    statusCode: 200,
+    status(value) { this.statusCode = value; return this; },
+    json(value) { this.body = value; return this; },
+  };
+  try {
+    await listTransactions({
+      user: { _id: cursorId },
+      query: { paymentMode: 'Cash', status: 'pending', sort: 'name_asc', cursor },
+    }, response, (error) => { throw error; });
+  } finally {
+    Transaction.find = originals.find;
+    Transaction.aggregate = originals.aggregate;
+    Transaction.countDocuments = originals.countDocuments;
+  }
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.success, true);
+  assert.equal(filter.paymentMode, 'Cash');
+  assert.equal(filter.status, 'pending');
+  assert.deepEqual(sort, { name: 1, _id: 1 });
+  assert.deepEqual(collation, { locale: 'en', strength: 2 });
+  assert.deepEqual(filter.$and[0].$or, [
+    { name: { $gt: 'Alice' } },
+    { name: 'Alice', _id: { $gt: cursorId } },
+  ]);
+});
