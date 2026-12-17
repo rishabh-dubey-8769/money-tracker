@@ -1,0 +1,11 @@
+Transaction sound assets are bundled locally to avoid third-party playback requests.
+
+earning.mp3 — "One or Two Gold Coins Slide on Wood Surface.wav" by The_Frisbee_of_Peace
+Source: https://freesound.org/people/The_Frisbee_of_Peace/sounds/575572
+Downloaded preview: https://cdn.freesound.org/previews/575/575572_6614920-hq.mp3
+License: CC0 1.0, https://creativecommons.org/publicdomain/zero/1.0/
+
+expenditure.mp3 — "Key:Swipe Card.wav" by ryanharding95
+Source: https://freesound.org/people/ryanharding95/sounds/272434
+Downloaded preview: https://cdn.freesound.org/previews/272/272434_5163890-hq.mp3
+License: CC0 1.0, https://creativecommons.org/publicdomain/zero/1.0/

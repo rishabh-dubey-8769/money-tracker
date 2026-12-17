@@ -1,0 +1,2487 @@
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { createPortal } from 'react-dom';
+import {
+  AlertTriangle, Bell, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Download, Flame, History, Home, MoreVertical, Plus,
+  Search, X, Pencil, Check, Trash2, ContactRound, TrendingDown, TrendingUp,
+  HandCoins, Send, LoaderCircle, RotateCcw, RefreshCw,
+} from 'lucide-react';
+
+const MODULES = {
+  income: { label: 'Total Income', short: 'Earnings', color: '#10B981', category: 'Salary' },
+  expenditure: { label: 'Total Expenditure', short: 'Expenditure', color: '#FF5A36', category: 'Food' },
+  collect: { label: 'To Collect', short: 'To Collect', color: '#F59E0B', category: 'Loan' },
+  pay: { label: 'To Pay', short: 'To Pay', color: '#B84DFF', category: 'Loan' },
+};
+const ACTION_ICONS = {
+  income: TrendingUp,
+  expenditure: Flame,
+  collect: HandCoins,
+  pay: Send,
+};
+const CARD_ICONS = {
+  income: TrendingUp,
+  expenditure: TrendingDown,
+  collect: HandCoins,
+  pay: Send,
+};
+const SUBMISSION_SOUND_URLS = {
+  income: '/sounds/earning.mp3',
+  expenditure: '/sounds/expenditure.mp3',
+};
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+const PAGE_SIZE = 40;
+const STORAGE_KEY = 'money-tracker.records.v1';
+const REMINDERS_KEY = 'money-tracker.reminders.v1';
+const TRASH_KEY = 'money-tracker.trash.v1';
+const PREFERENCES_KEY = 'money-tracker.preferences.v1';
+
+const rupees = (value) => {
+  const amount = Number(value || 0);
+  return `₹${amount.toLocaleString('en-IN', {
+    minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+};
+const today = () => {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+};
+const toLocalDateInput = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const getTransactionsUrl = ({ activeModule, range, search, amountSort, sortBy, selectedPerson, cursor, status, paymentMode }) => {
+  const query = new URLSearchParams({ limit: '40' });
+  if (activeModule) query.set('type', activeModule);
+  if (range.from) query.set('from', range.from);
+  if (range.to) query.set('to', range.to);
+  if (search.trim()) query.set('search', search.trim());
+  const sort = amountSort ? `amount_${amountSort}` : sortBy === 'oldest' ? 'date_asc' : sortBy === 'name' ? 'name_asc' : '';
+  if (sort) query.set('sort', sort);
+  if (status) query.set('status', status);
+  if (paymentMode) query.set('paymentMode', paymentMode);
+  if (selectedPerson?.phone) query.set('phone', selectedPerson.phone);
+  else if (selectedPerson?.name) query.set('search', selectedPerson.name);
+  if (cursor) query.set('cursor', cursor);
+  return `${API_BASE}/api/transactions?${query.toString()}`;
+};
+const normalizeApiRecord = (record) => ({ ...record, createdAt: new Date(record.createdAt).getTime() });
+const makeId = () => crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+const bytesToHex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+const deriveLocalPinHash = async (pin, saltHex, iterations) => {
+  const salt = new Uint8Array(saltHex.match(/.{2}/g).map((part) => parseInt(part, 16)));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, key, 256);
+  return bytesToHex(new Uint8Array(bits));
+};
+const normalizePhone = (phone = '') => {
+  const digits = String(phone).replace(/\D/g, '');
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+const sanitizeMobile = (value = '') => String(value).replace(/\D/g, '').slice(0, 10);
+const isValidEmail = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(value || '').trim());
+const parseLocalDate = (value) => {
+  if (!value) return null;
+  const [year, month, day] = value.split('-').map(Number);
+  return year && month && day ? new Date(year, month - 1, day) : null;
+};
+const formatDateLabel = (value) => {
+  const date = parseLocalDate(value);
+  return date ? date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Choose date';
+};
+
+function usePopupPosition(open, anchorRef, preferredWidth, estimatedHeight) {
+  const [position, setPosition] = useState(null);
+  useEffect(() => {
+    if (!open) {
+      setPosition(null);
+      return undefined;
+    }
+    const update = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const bounds = anchor.getBoundingClientRect();
+      const width = Math.min(preferredWidth, window.innerWidth - 24);
+      const height = Math.min(estimatedHeight, window.innerHeight - 24);
+      const below = window.innerHeight - bounds.bottom - 12;
+      const above = bounds.top - 12;
+      const top = below >= height || below >= above
+        ? Math.min(bounds.bottom + 8, window.innerHeight - height - 12)
+        : Math.max(12, bounds.top - height - 8);
+      setPosition({
+        position: 'fixed',
+        top,
+        left: Math.max(12, Math.min(bounds.left, window.innerWidth - width - 12)),
+        width,
+        maxHeight: Math.max(120, window.innerHeight - 24),
+      });
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [open, anchorRef, preferredWidth, estimatedHeight]);
+  return position;
+}
+
+function SciFiSelect({ label, value, options, onChange, tone, displayPrefix = '', emptyLabel }) {
+  const id = useId();
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const optionRefs = useRef([]);
+  const items = options.map((option) => typeof option === 'string' ? { value: option, label: option } : option);
+  const selectedIndex = Math.max(0, items.findIndex((option) => option.value === value));
+  const triggerLabel = value === '' && emptyLabel
+    ? emptyLabel
+    : `${displayPrefix ? `${displayPrefix} ` : ''}${items[selectedIndex]?.label ?? items[0]?.label}`;
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(selectedIndex);
+  const position = usePopupPosition(open, triggerRef, 280, Math.min(items.length * 42 + 16, 340));
+  const close = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+  useEffect(() => {
+    if (!open) return undefined;
+    const frame = window.requestAnimationFrame(() => optionRefs.current[activeIndex]?.focus());
+    const onOutside = (event) => {
+      if (!triggerRef.current?.contains(event.target) && !menuRef.current?.contains(event.target)) setOpen(false);
+    };
+    const onEscape = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener('pointerdown', onOutside);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener('pointerdown', onOutside);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [open, activeIndex]);
+  const moveFocus = (nextIndex) => {
+    const index = (nextIndex + items.length) % items.length;
+    setActiveIndex(index);
+    optionRefs.current[index]?.focus();
+  };
+  const handleMenuKeyDown = (event) => {
+    if (event.key === 'ArrowDown') { event.preventDefault(); moveFocus(activeIndex + 1); }
+    if (event.key === 'ArrowUp') { event.preventDefault(); moveFocus(activeIndex - 1); }
+    if (event.key === 'Home') { event.preventDefault(); moveFocus(0); }
+    if (event.key === 'End') { event.preventDefault(); moveFocus(items.length - 1); }
+    if (event.key === 'Escape') { event.preventDefault(); close(); }
+  };
+  return <>
+    <button
+      ref={triggerRef}
+      className="sci-select-trigger"
+      style={tone ? { '--module': tone } : undefined}
+      type="button"
+      role="combobox"
+      aria-label={label}
+      aria-haspopup="listbox"
+      aria-controls={id}
+      aria-expanded={open}
+      onClick={() => {
+        if (open) setOpen(false);
+        else {
+          setActiveIndex(selectedIndex);
+          setOpen(true);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          setActiveIndex(selectedIndex);
+          setOpen(true);
+        }
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          setOpen((current) => !current);
+        }
+      }}
+    >
+      <span>{triggerLabel}</span><ChevronDown size={15} aria-hidden="true" />
+    </button>
+    {open && position && createPortal(
+      <div ref={menuRef} id={id} className="sci-select-menu" role="listbox" aria-label={label} style={{ ...position, '--module': tone || '#a88cff' }} onKeyDown={handleMenuKeyDown}>
+        {items.map((option, index) => (
+          <button
+            ref={(element) => { optionRefs.current[index] = element; }}
+            key={option.value}
+            className={index === selectedIndex ? 'selected' : ''}
+            style={MODULES[option.value]?.color ? { '--option-module': MODULES[option.value].color } : undefined}
+            type="button"
+            role="option"
+            aria-selected={index === selectedIndex}
+            tabIndex={activeIndex === index ? 0 : -1}
+            onFocus={() => setActiveIndex(index)}
+            onClick={() => {
+              onChange(option.value);
+              close();
+            }}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>,
+      document.body
+    )}
+  </>;
+}
+
+function DatePicker({ label, value, onChange, min, max, tone, displayPrefix = '' }) {
+  const id = useId();
+  const triggerRef = useRef(null);
+  const popupRef = useRef(null);
+  const [open, setOpen] = useState(false);
+  const [month, setMonth] = useState(() => parseLocalDate(value) || new Date());
+  const [pickerView, setPickerView] = useState('days');
+  const position = usePopupPosition(open, triggerRef, 304, 350);
+  const year = month.getFullYear();
+  const minDate = parseLocalDate(min);
+  const maxDate = parseLocalDate(max);
+  const monthStart = new Date(month.getFullYear(), month.getMonth(), 1);
+  const firstDay = new Date(monthStart);
+  firstDay.setDate(firstDay.getDate() - ((firstDay.getDay() + 6) % 7));
+  const months = Array.from({ length: 12 }, (_, index) => new Date(year, index, 1));
+  const years = Array.from({ length: 12 }, (_, index) => year - 5 + index);
+  const days = Array.from({ length: 42 }, (_, index) => {
+    const date = new Date(firstDay);
+    date.setDate(firstDay.getDate() + index);
+    return date;
+  });
+  const yearIsSelectable = (candidateYear) => {
+    const first = new Date(candidateYear, 0, 1);
+    const last = new Date(candidateYear, 11, 31);
+    return (!minDate || last >= minDate) && (!maxDate || first <= maxDate);
+  };
+  const monthIsSelectable = (candidateMonth) => {
+    const first = new Date(year, candidateMonth.getMonth(), 1);
+    const last = new Date(year, candidateMonth.getMonth() + 1, 0);
+    return (!minDate || last >= minDate) && (!maxDate || first <= maxDate);
+  };
+  const close = () => {
+    setOpen(false);
+    setPickerView('days');
+    triggerRef.current?.focus();
+  };
+  useEffect(() => {
+    if (!open) return undefined;
+    const onOutside = (event) => {
+      if (!triggerRef.current?.contains(event.target) && !popupRef.current?.contains(event.target)) setOpen(false);
+    };
+    const onEscape = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener('pointerdown', onOutside);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onOutside);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [open]);
+  const shiftMonth = (amount) => setMonth((current) => new Date(current.getFullYear(), current.getMonth() + amount, 1));
+  const chooseDate = (dateValue) => {
+    onChange(dateValue);
+    close();
+  };
+  return <>
+    <button
+      ref={triggerRef}
+      className="date-trigger"
+      style={tone ? { '--module': tone } : undefined}
+      type="button"
+      aria-label={label}
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      aria-controls={id}
+      onClick={() => {
+        if (open) setOpen(false);
+        else {
+          setMonth(parseLocalDate(value) || new Date());
+          setPickerView('days');
+          setOpen(true);
+        }
+      }}
+    >
+      <CalendarDays size={16} aria-hidden="true" /><span>{displayPrefix
+        ? value ? `${displayPrefix} · ${formatDateLabel(value)}` : `${displayPrefix} date`
+        : value ? formatDateLabel(value) : `Choose ${label}`}</span>
+    </button>
+    {open && position && createPortal(
+      <div ref={popupRef} id={id} className="date-popover" role="dialog" aria-label={`${label} calendar`} style={{ ...position, '--module': tone || '#a88cff' }}>
+        <div className="calendar-heading">
+          <button type="button" aria-label="Previous month" onClick={() => shiftMonth(-1)}><ChevronLeft size={17} /></button>
+          <div className="calendar-title-selectors">
+            <button type="button" aria-label="Choose month" aria-expanded={pickerView === 'months'} onClick={() => setPickerView((current) => current === 'months' ? 'days' : 'months')}>{month.toLocaleDateString('en-IN', { month: 'long' })}<ChevronDown size={13} /></button>
+            <button type="button" aria-label="Choose year" aria-expanded={pickerView === 'years'} onClick={() => setPickerView((current) => current === 'years' ? 'days' : 'years')}>{year}<ChevronDown size={13} /></button>
+          </div>
+          <button type="button" aria-label="Next month" onClick={() => shiftMonth(1)}><ChevronRight size={17} /></button>
+        </div>
+        {pickerView === 'days' && <div className="calendar-grid" role="grid" aria-label={label}>
+          {['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map((day) => <span className="calendar-weekday" key={day}>{day}</span>)}
+          {days.map((date) => {
+            const dateValue = toLocalDateInput(date);
+            const disabled = Boolean((min && dateValue < min) || (max && dateValue > max));
+            const isCurrentMonth = date.getMonth() === month.getMonth();
+            return <button
+              type="button"
+              key={dateValue}
+              className={`${dateValue === value ? 'selected' : ''} ${isCurrentMonth ? '' : 'outside-month'}`}
+              aria-label={date.toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}
+              aria-pressed={dateValue === value}
+              disabled={disabled}
+              onClick={() => chooseDate(dateValue)}
+            >{date.getDate()}</button>;
+          })}
+        </div>}
+        {pickerView === 'months' && <div className="calendar-choice-grid month-choice-grid" aria-label="Choose month">
+          {months.map((candidate) => {
+            const candidateMonth = candidate.getMonth();
+            return <button
+              type="button"
+              key={candidateMonth}
+              className={candidateMonth === month.getMonth() ? 'selected' : ''}
+              disabled={!monthIsSelectable(candidate)}
+              onClick={() => { setMonth((current) => new Date(current.getFullYear(), candidateMonth, 1)); setPickerView('days'); }}
+            >{candidate.toLocaleDateString('en-IN', { month: 'short' })}</button>;
+          })}
+        </div>}
+        {pickerView === 'years' && <>
+          <div className="calendar-choice-grid year-choice-grid" aria-label="Choose year">
+            {years.map((candidateYear) => <button
+              type="button"
+              key={candidateYear}
+              className={candidateYear === year ? 'selected' : ''}
+              disabled={!yearIsSelectable(candidateYear)}
+              onClick={() => { setMonth((current) => new Date(candidateYear, current.getMonth(), 1)); setPickerView('days'); }}
+            >{candidateYear}</button>)}
+          </div>
+        </>}
+      </div>,
+      document.body
+    )}
+  </>;
+}
+function IconFor({ type }) {
+  const Icon = CARD_ICONS[type];
+  return <Icon size={17} aria-hidden="true" />;
+}
+
+let submissionAudioContext;
+const submissionAudioBuffers = new Map();
+const submissionAudioLoads = new Map();
+const submissionAudioElements = new Map();
+const submissionAudioStopTimers = new Map();
+const getSubmissionAudioContext = () => {
+  const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextConstructor) return null;
+  if (!submissionAudioContext) submissionAudioContext = new AudioContextConstructor();
+  return submissionAudioContext;
+};
+const getSubmissionAudioElement = (type) => {
+  let audio = submissionAudioElements.get(type);
+  if (!audio) {
+    audio = new Audio();
+    audio.preload = 'auto';
+    audio.volume = 1;
+    audio.addEventListener('error', () => console.warn(`Could not load the ${type} sound file.`), { once: true });
+    audio.src = SUBMISSION_SOUND_URLS[type];
+    audio.load();
+    submissionAudioElements.set(type, audio);
+  }
+  return audio;
+};
+const loadSubmissionSound = (type, context) => {
+  const cachedBuffer = submissionAudioBuffers.get(type);
+  if (cachedBuffer) return Promise.resolve(cachedBuffer);
+  const pendingLoad = submissionAudioLoads.get(type);
+  if (pendingLoad) return pendingLoad;
+  const load = fetch(SUBMISSION_SOUND_URLS[type])
+    .then((response) => {
+      if (!response.ok) throw new Error(`Sound file returned HTTP ${response.status}`);
+      return response.arrayBuffer();
+    })
+    .then((data) => context.decodeAudioData(data))
+    .then((buffer) => {
+      submissionAudioBuffers.set(type, buffer);
+      return buffer;
+    })
+    .catch((error) => {
+      submissionAudioLoads.delete(type);
+      console.warn(`Could not decode the ${type} sound; using HTML audio or a synthesized fallback.`, error);
+      return null;
+    });
+  submissionAudioLoads.set(type, load);
+  return load;
+};
+const playSynthesizedSubmissionCue = (context, type) => {
+  const now = context.currentTime;
+  if (type === 'income') {
+    [880, 1320, 1760].forEach((frequency, index) => {
+      const start = now + index * 0.07;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.11, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.25);
+    });
+    return;
+  }
+  if (type === 'expenditure') {
+    const noiseBuffer = context.createBuffer(1, Math.ceil(context.sampleRate * 0.12), context.sampleRate);
+    const noiseData = noiseBuffer.getChannelData(0);
+    for (let index = 0; index < noiseData.length; index += 1) noiseData[index] = (Math.random() * 2 - 1) * (1 - index / noiseData.length);
+    const noise = context.createBufferSource();
+    const filter = context.createBiquadFilter();
+    const noiseGain = context.createGain();
+    const oscillator = context.createOscillator();
+    const toneGain = context.createGain();
+    noise.buffer = noiseBuffer;
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(900, now);
+    noiseGain.gain.setValueAtTime(0.0001, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.11, now + 0.008);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+    oscillator.type = 'triangle';
+    oscillator.frequency.setValueAtTime(165, now);
+    oscillator.frequency.exponentialRampToValueAtTime(90, now + 0.16);
+    toneGain.gain.setValueAtTime(0.0001, now);
+    toneGain.gain.exponentialRampToValueAtTime(0.075, now + 0.01);
+    toneGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.17);
+    noise.connect(filter).connect(noiseGain).connect(context.destination);
+    oscillator.connect(toneGain).connect(context.destination);
+    noise.start(now);
+    noise.stop(now + 0.13);
+    oscillator.start(now);
+    oscillator.stop(now + 0.18);
+  }
+};
+const unlockSubmissionAudio = () => {
+  Object.keys(SUBMISSION_SOUND_URLS).forEach((type) => {
+    try {
+      const audio = getSubmissionAudioElement(type);
+      audio.muted = true;
+      const playback = audio.play();
+      if (playback && typeof playback.then === 'function') {
+        playback.then(() => {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.muted = false;
+        }).catch((error) => {
+          audio.muted = false;
+          console.warn(`Could not unlock ${type} HTML audio.`, error);
+        });
+      } else {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.muted = false;
+      }
+    } catch (error) {
+      console.warn(`Could not initialize ${type} HTML audio.`, error);
+    }
+  });
+  try {
+    const context = getSubmissionAudioContext();
+    if (!context) {
+      console.warn('Web Audio is unavailable; HTML audio will be used for transaction sounds.');
+      return;
+    }
+    if (context.state === 'suspended') {
+      context.resume().catch((error) => console.warn('Could not unlock transaction audio.', error));
+    }
+    Object.keys(SUBMISSION_SOUND_URLS).forEach((type) => { void loadSubmissionSound(type, context); });
+  } catch (error) {
+    console.warn('Could not initialize transaction audio.', error);
+  }
+};
+const prepareSubmissionCue = (type) => {
+  if (type !== 'income' && type !== 'expenditure') return;
+  try {
+    if (localStorage.getItem('money-tracker.silent') === 'true') return;
+    const context = getSubmissionAudioContext();
+    if (!context) return;
+    if (context.state === 'suspended') {
+      context.resume().catch((error) => console.warn('Could not prepare transaction audio.', error));
+    }
+    void loadSubmissionSound(type, context);
+  } catch (error) {
+    console.warn(`Could not prepare the ${type} sound.`, error);
+  }
+};
+const playDecodedSubmissionSound = (context, type, buffer) => {
+  const now = context.currentTime;
+  const duration = type === 'expenditure' ? Math.min(buffer.duration, 0.65) : buffer.duration;
+  const source = context.createBufferSource();
+  const compressor = context.createDynamicsCompressor();
+  const gain = context.createGain();
+  let peak = 0;
+  for (let channelIndex = 0; channelIndex < buffer.numberOfChannels; channelIndex += 1) {
+    const samples = buffer.getChannelData(channelIndex);
+    for (let sampleIndex = 0; sampleIndex < samples.length; sampleIndex += 1) {
+      peak = Math.max(peak, Math.abs(samples[sampleIndex]));
+    }
+  }
+  source.buffer = buffer;
+  compressor.threshold.setValueAtTime(-12, now);
+  compressor.knee.setValueAtTime(10, now);
+  compressor.ratio.setValueAtTime(4, now);
+  compressor.attack.setValueAtTime(0.003, now);
+  compressor.release.setValueAtTime(0.15, now);
+  gain.gain.setValueAtTime(Math.min(8, (type === 'income' ? 0.86 : 0.72) / Math.max(peak, 0.001)), now);
+  if (type === 'expenditure') {
+    const filter = context.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1500, now);
+    source.connect(filter).connect(compressor);
+  } else {
+    source.connect(compressor);
+  }
+  compressor.connect(gain).connect(context.destination);
+  source.start(now, 0, duration);
+};
+const playHtmlSubmissionSound = async (type) => {
+  const audio = getSubmissionAudioElement(type);
+  const stopTimer = submissionAudioStopTimers.get(type);
+  if (stopTimer) window.clearTimeout(stopTimer);
+  submissionAudioStopTimers.delete(type);
+  audio.pause();
+  audio.currentTime = 0;
+  audio.muted = false;
+  audio.volume = 1;
+  const playback = audio.play();
+  if (playback && typeof playback.then === 'function') await playback;
+  if (audio.paused) throw new Error('The audio element did not start playback.');
+  if (type === 'expenditure') {
+    const timer = window.setTimeout(() => {
+      if (submissionAudioStopTimers.get(type) !== timer) return;
+      audio.pause();
+      audio.currentTime = 0;
+      submissionAudioStopTimers.delete(type);
+    }, 650);
+    submissionAudioStopTimers.set(type, timer);
+  }
+};
+const playSubmissionCue = async (type) => {
+  if (type !== 'income' && type !== 'expenditure') return;
+  let context;
+  try {
+    if (localStorage.getItem('money-tracker.silent') === 'true') return;
+  } catch (error) {
+    console.warn('Could not read the transaction sound preference.', error);
+    return;
+  }
+  try {
+    try {
+      if (navigator.vibrate) navigator.vibrate(type === 'expenditure' ? [18, 35, 18] : 24);
+    } catch (error) {
+      console.warn('Could not play the transaction haptic.', error);
+    }
+    try {
+      context = getSubmissionAudioContext();
+      if (context?.state === 'suspended') await context.resume();
+      if (context?.state === 'running') {
+        const buffer = await loadSubmissionSound(type, context);
+        if (buffer) {
+          playDecodedSubmissionSound(context, type, buffer);
+          return;
+        }
+      }
+    } catch (error) {
+      console.warn(`Could not play the decoded ${type} sound; trying HTML audio.`, error);
+    }
+    try {
+      await playHtmlSubmissionSound(type);
+      return;
+    } catch (error) {
+      console.warn(`Could not play the ${type} audio file.`, error);
+    }
+    if (!context) context = getSubmissionAudioContext();
+    if (context?.state === 'suspended') await context.resume();
+    if (context?.state === 'running') {
+      playSynthesizedSubmissionCue(context, type);
+      return;
+    }
+    console.warn(`Transaction sound is blocked because audio is unavailable or suspended (${type}).`);
+  } catch (error) {
+    console.warn('Could not play the transaction sound.', error);
+    if (context?.state === 'running') {
+      try {
+        playSynthesizedSubmissionCue(context, type);
+      } catch (fallbackError) {
+        console.warn('Could not play the synthesized transaction sound.', fallbackError);
+      }
+    }
+  }
+};
+const seedTransactions = () => [];
+
+function readRecords() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    return Array.isArray(saved) ? saved : seedTransactions();
+  } catch {
+    return seedTransactions();
+  }
+}
+function readReminders() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(REMINDERS_KEY));
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return [];
+  }
+}
+function readTrash() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TRASH_KEY));
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return [];
+  }
+}
+function readPreferences() {
+  try {
+    return JSON.parse(localStorage.getItem(PREFERENCES_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function App() {
+  const systemReducedMotion = useReducedMotion();
+  const [records, setRecords] = useState(readRecords);
+  const [deletedRecords, setDeletedRecords] = useState(readTrash);
+  const [preferences, setPreferences] = useState(readPreferences);
+  const [lowPower3D, setLowPower3D] = useState(() => localStorage.getItem('money-tracker.low-power-3d') === 'true');
+  const [pinLockEnabled, setPinLockEnabled] = useState(() => Boolean(localStorage.getItem('money-tracker.pin-lock')));
+  const [appLocked, setAppLocked] = useState(false);
+  const [unlockPin, setUnlockPin] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+  const [page, setPage] = useState('home');
+  const [activeModule, setActiveModule] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [paymentModeFilter, setPaymentModeFilter] = useState('');
+  const [range, setRange] = useState({ from: '', to: '' });
+  const [sortBy, setSortBy] = useState('newest');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [fabOpen, setFabOpen] = useState(false);
+  const [formType, setFormType] = useState('');
+  const [csvOpen, setCsvOpen] = useState(false);
+  const [selectedPerson, setSelectedPerson] = useState(null);
+  const [reminders, setReminders] = useState(readReminders);
+  const [toast, setToast] = useState('');
+  const [toastModule, setToastModule] = useState('');
+  const [effect, setEffect] = useState(null);
+  const [flippingRecordId, setFlippingRecordId] = useState(null);
+  const [settlementRecord, setSettlementRecord] = useState(null);
+  const [confirmation, setConfirmation] = useState(null);
+  const [lastDeleted, setLastDeleted] = useState(null);
+  const toastTimer = useRef(null);
+  const searchInputRef = useRef(null);
+  const fabWrapRef = useRef(null);
+  const [silent, setSilent] = useState(() => localStorage.getItem('money-tracker.silent') === 'true');
+  const [authUser, setAuthUser] = useState(null);
+  const [remoteMode, setRemoteMode] = useState(false);
+  const [remoteCursor, setRemoteCursor] = useState(null);
+  const [remoteHasMore, setRemoteHasMore] = useState(false);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [apiError, setApiError] = useState('');
+  const [remoteSummary, setRemoteSummary] = useState(null);
+  const [remoteStats, setRemoteStats] = useState(null);
+  const [lastSync, setLastSync] = useState('');
+  const [trashError, setTrashError] = useState('');
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [accountCsvOpen, setAccountCsvOpen] = useState(false);
+  const [csvExportRecords, setCsvExportRecords] = useState([]);
+  const [reducedMotion3D, setReducedMotion3D] = useState(() => localStorage.getItem('money-tracker.reduced-3d') === 'true');
+  const motionIsReduced = Boolean(systemReducedMotion || lowPower3D || reducedMotion3D);
+  const overlayOpen = Boolean(appLocked || formType || settlementRecord || csvOpen || accountCsvOpen || confirmation);
+  const dockShouldYield = overlayOpen;
+  const amountSort = sortBy === 'amount-low' ? 'asc' : sortBy === 'amount-high' ? 'desc' : '';
+  const flashToast = (message, duration = 2400, module = '') => {
+    setToast(message);
+    setToastModule(module);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      setToast('');
+      setToastModule('');
+    }, duration);
+  };
+  const confirmPendingAction = async () => {
+    const action = confirmation?.onConfirm;
+    setConfirmation(null);
+    if (action) await action();
+  };
+
+  useEffect(() => {
+    Object.keys(SUBMISSION_SOUND_URLS).forEach((type) => {
+      try {
+        getSubmissionAudioElement(type);
+      } catch (error) {
+        console.warn(`Could not preload the ${type} sound.`, error);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    let unlocked = false;
+    const unlock = () => {
+      if (unlocked) return;
+      unlocked = true;
+      document.removeEventListener('pointerdown', unlock, true);
+      document.removeEventListener('keydown', unlock, true);
+      unlockSubmissionAudio();
+    };
+    document.addEventListener('pointerdown', unlock, true);
+    document.addEventListener('keydown', unlock, true);
+    return () => {
+      document.removeEventListener('pointerdown', unlock, true);
+      document.removeEventListener('keydown', unlock, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!overlayOpen) return undefined;
+    const root = document.documentElement;
+    const body = document.body;
+    const previousRootOverflow = root.style.overflow;
+    const previousBodyOverflow = body.style.overflow;
+    const previousRootOverscroll = root.style.overscrollBehavior;
+    const previousBodyOverscroll = body.style.overscrollBehavior;
+    root.style.overflow = 'hidden';
+    body.style.overflow = 'hidden';
+    root.style.overscrollBehavior = 'none';
+    body.style.overscrollBehavior = 'none';
+    return () => {
+      root.style.overflow = previousRootOverflow;
+      body.style.overflow = previousBodyOverflow;
+      root.style.overscrollBehavior = previousRootOverscroll;
+      body.style.overscrollBehavior = previousBodyOverscroll;
+    };
+  }, [overlayOpen]);
+
+  useEffect(() => {
+    if (!remoteMode) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+      localStorage.setItem(REMINDERS_KEY, JSON.stringify(reminders));
+      localStorage.setItem(TRASH_KEY, JSON.stringify(deletedRecords));
+    }
+  }, [records, reminders, deletedRecords, remoteMode]);
+  useEffect(() => {
+    localStorage.setItem(PREFERENCES_KEY, JSON.stringify(preferences));
+  }, [preferences]);
+  useEffect(() => {
+    localStorage.setItem('money-tracker.low-power-3d', String(lowPower3D));
+  }, [lowPower3D]);
+  useEffect(() => {
+    localStorage.setItem('money-tracker.reduced-3d', String(reducedMotion3D));
+  }, [reducedMotion3D]);
+  useEffect(() => {
+    if (!pinLockEnabled || appLocked) return undefined;
+    let timer;
+    const resetTimer = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setAppLocked(true), 5 * 60 * 1000);
+    };
+    ['pointerdown', 'keydown', 'touchstart'].forEach((event) => window.addEventListener(event, resetTimer, { passive: true }));
+    resetTimer();
+    return () => {
+      window.clearTimeout(timer);
+      ['pointerdown', 'keydown', 'touchstart'].forEach((event) => window.removeEventListener(event, resetTimer));
+    };
+  }, [pinLockEnabled, appLocked]);
+  useEffect(() => {
+    if (import.meta.env.DEV && !import.meta.env.VITE_API_BASE_URL) return undefined;
+    let active = true;
+    fetch(`${API_BASE}/api/auth/me`, { credentials: 'include' })
+      .then(async (response) => response.ok ? response.json() : null)
+      .then((body) => {
+        if (active && body?.success && body.user) {
+          setAuthUser(body.user);
+          setRemoteMode(true);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!remoteMode) return undefined;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setRemoteLoading(true);
+      try {
+        const response = await fetch(getTransactionsUrl({
+          activeModule, range, search, amountSort, sortBy, selectedPerson,
+          status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+          paymentMode: paymentModeFilter,
+        }), {
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        const body = await response.json();
+        if (!response.ok || !body.success) throw new Error(body.message || 'Could not load your cloud transactions.');
+        setRecords(body.records.map(normalizeApiRecord));
+        setRemoteSummary(body.summary);
+        setRemoteStats({ totalCount: body.totalCount, pendingCounts: body.pendingCounts });
+        setRemoteCursor(body.nextCursor);
+        setRemoteHasMore(Boolean(body.nextCursor));
+        setLastSync(new Date().toISOString());
+        setVisibleCount(PAGE_SIZE);
+        setApiError('');
+      } catch (error) {
+        if (error.name !== 'AbortError') setApiError(error.message);
+      } finally {
+        if (!controller.signal.aborted) setRemoteLoading(false);
+      }
+    }, search.trim() ? 220 : 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [remoteMode, activeModule, range, search, amountSort, sortBy, selectedPerson, statusFilter, paymentModeFilter]);
+  useEffect(() => {
+    const checkDueReminders = () => {
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      const currentDate = today();
+      const currentTime = new Date().toTimeString().slice(0, 5);
+      const due = [
+        ...reminders.filter((item) => item.date === currentDate && (!item.time || currentTime >= item.time)),
+        ...records.filter((item) => item.remindMe && item.dueDate === currentDate && item.status === 'pending'),
+      ];
+      due.forEach((item) => {
+        const key = `money-tracker.notified.${item.id}.${currentDate}`;
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, 'true');
+        const title = item.title || `Payment reminder: ${item.name}`;
+        const body = item.title ? 'Your personal reminder is due today.' : `${item.type === 'collect' ? 'Collect' : 'Pay'} ${rupees(item.remainingAmount ?? item.amount)} today.`;
+        if (navigator.serviceWorker?.controller) {
+          navigator.serviceWorker.ready.then((registration) => registration.showNotification(title, { body, icon: '/icons/paisaflow.svg', tag: key }));
+        } else {
+          new Notification(title, { body });
+        }
+      });
+    };
+    checkDueReminders();
+    const timer = window.setInterval(checkDueReminders, 60_000);
+    return () => window.clearInterval(timer);
+  }, [records, reminders]);
+  useEffect(() => {
+    const close = (event) => {
+      const popupOpen = document.querySelector('.date-popover, .sci-select-menu, .row-menu');
+      if (event.key === 'Escape' && document.querySelector('.confirmation-modal')) {
+        setConfirmation(null);
+        return;
+      }
+      if (event.key === 'Escape' && !popupOpen) {
+        setFabOpen(false);
+        setFormType('');
+        setSettlementRecord(null);
+        setCsvOpen(false);
+        setAccountCsvOpen(false);
+      }
+      if (event.key === '/' && !popupOpen && !document.activeElement?.matches('input, textarea, select, [contenteditable="true"], [role="combobox"], [role="option"]')) {
+        event.preventDefault();
+        setPage('home'); setSearchOpen(true);
+      }
+    };
+    const closeMenuOutside = (event) => {
+      if (fabWrapRef.current && !fabWrapRef.current.contains(event.target)) setFabOpen(false);
+    };
+    window.addEventListener('keydown', close);
+    document.addEventListener('pointerdown', closeMenuOutside);
+    return () => {
+      window.removeEventListener('keydown', close);
+      document.removeEventListener('pointerdown', closeMenuOutside);
+    };
+  }, []);
+  useEffect(() => {
+    if (page !== 'home' || !searchOpen) return undefined;
+    let frame = 0;
+    let attempts = 0;
+    const focusWhenReady = () => {
+      if (searchInputRef.current) {
+        searchInputRef.current.focus();
+        return;
+      }
+      if (attempts++ < 60) frame = window.requestAnimationFrame(focusWhenReady);
+    };
+    frame = window.requestAnimationFrame(focusWhenReady);
+    return () => window.cancelAnimationFrame(frame);
+  }, [page, searchOpen]);
+
+  const totals = useMemo(() => Object.keys(MODULES).reduce((acc, type) => {
+    if (remoteMode && remoteSummary) {
+      acc[type] = Number(remoteSummary[type] || 0);
+      return acc;
+    }
+    acc[type] = records.filter((item) => item.type === type && item.status !== 'deleted')
+      .reduce((sum, item) => sum + Number(type === 'collect' || type === 'pay'
+        ? (item.remainingAmount ?? (item.status === 'settled' ? 0 : item.amount)) : item.amount || 0), 0);
+    return acc;
+  }, {}), [records, remoteMode, remoteSummary]);
+
+  const filtered = useMemo(() => {
+    let result = records.filter((item) => item.status !== 'deleted');
+    if (activeModule) result = result.filter((item) => item.type === activeModule);
+    if (selectedPerson) result = result.filter((item) => selectedPerson.phone
+      ? normalizePhone(item.phone) === selectedPerson.phone
+      : String(item.name || '').toLowerCase() === selectedPerson.name.toLowerCase());
+    if (range.from) result = result.filter((item) => item.date >= range.from);
+    if (range.to) result = result.filter((item) => item.date <= range.to);
+    if (search.trim()) {
+      const needle = search.toLowerCase();
+      result = result.filter((item) =>
+        [item.name, item.phone, item.note, item.category, item.paymentMode]
+          .some((value) => String(value || '').toLowerCase().includes(needle)));
+    }
+    if (statusFilter === 'pending') result = result.filter((item) => item.status === 'pending');
+    if (statusFilter === 'settled') result = result.filter((item) => ['settled', 'completed'].includes(item.status));
+    if (statusFilter === 'overdue') result = result.filter((item) => item.status === 'pending' && item.dueDate && item.dueDate < today());
+    if (paymentModeFilter) result = result.filter((item) => item.paymentMode === paymentModeFilter);
+    result.sort((a, b) => {
+      if (sortBy === 'amount-low') return Number(a.amount) - Number(b.amount);
+      if (sortBy === 'amount-high') return Number(b.amount) - Number(a.amount);
+      if (sortBy === 'oldest') return a.date.localeCompare(b.date) || a.createdAt - b.createdAt;
+      if (sortBy === 'name') return String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }) || a.date.localeCompare(b.date);
+      return b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
+    });
+    return result;
+  }, [records, activeModule, selectedPerson, range, search, statusFilter, paymentModeFilter, sortBy]);
+
+  const saveRecord = async (record) => {
+    let savedRecord = { ...record, id: makeId(), createdAt: Date.now(), remainingAmount: ['collect', 'pay'].includes(record.type) ? record.amount : 0 };
+    if (record.type === 'income' || record.type === 'expenditure') prepareSubmissionCue(record.type);
+    if (remoteMode) {
+      const response = await fetch(`${API_BASE}/api/transactions`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...record, idempotencyKey: makeId() }),
+      });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not save this transaction.');
+      savedRecord = normalizeApiRecord(body.record);
+      setRemoteSummary((summary) => ({ ...(summary || {}), [record.type]: Number(summary?.[record.type] || 0) + (['collect', 'pay'].includes(record.type) ? record.amount : record.amount) }));
+      setRemoteStats((stats) => stats ? {
+        ...stats,
+        totalCount: Number(stats.totalCount || 0) + 1,
+        pendingCounts: ['collect', 'pay'].includes(record.type)
+          ? { ...stats.pendingCounts, [record.type]: Number(stats.pendingCounts?.[record.type] || 0) + 1 }
+          : stats.pendingCounts,
+      } : stats);
+    }
+    setRecords((current) => [savedRecord, ...current]);
+    if (record.type === 'income' || record.type === 'expenditure') playSubmissionCue(record.type);
+    setEffect({ id: makeId(), type: record.type });
+    window.setTimeout(() => setEffect(null), 1150);
+    setFormType('');
+    flashToast(`${MODULES[record.type].short} added`, 2400, record.type);
+  };
+  const settleRecord = async (record, settlement) => {
+    const balancePaise = Math.round(Number(record.remainingAmount ?? record.amount) * 100);
+    const settledPaise = Math.round(settlement.amount * 100);
+    let updated = {
+      ...record,
+      remainingAmount: Math.max(0, balancePaise - settledPaise) / 100,
+      settlements: [...(record.settlements || []), settlement],
+    };
+    if (remoteMode) {
+      const response = await fetch(`${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/settlements`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(settlement),
+      });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not save this settlement.');
+      updated = normalizeApiRecord(body.record);
+      setRemoteSummary((summary) => summary ? { ...summary, [record.type]: Math.max(0, Number(summary[record.type] || 0) - settlement.amount) } : summary);
+    }
+    if (updated.remainingAmount <= 0) updated.status = 'settled';
+    if (updated.status === 'settled') {
+      setFlippingRecordId(record.id);
+      window.setTimeout(() => setFlippingRecordId(null), 720);
+    }
+    setEffect({ id: makeId(), type: record.type, kind: 'settlement' });
+    window.setTimeout(() => setEffect(null), 1150);
+    setRecords((current) => current.map((item) => item.id === record.id ? updated : item));
+    setSettlementRecord(null);
+    flashToast('Settlement saved', 2400, record.type);
+  };
+  const deleteRecord = async (id) => {
+    const removed = records.find((item) => item.id === id);
+    if (!removed) return;
+    if (remoteMode && removed) {
+      try {
+        const response = await fetch(`${API_BASE}/api/transactions/${encodeURIComponent(id)}`, { method: 'DELETE', credentials: 'include' });
+        const body = await response.json();
+        if (!response.ok || !body.success) throw new Error(body.message || 'Could not delete the transaction.');
+      } catch (error) {
+        setApiError(error.message);
+        return;
+      }
+      const decrement = ['collect', 'pay'].includes(removed.type)
+        ? Number(removed.remainingAmount ?? (removed.status === 'settled' ? 0 : removed.amount))
+        : Number(removed.amount);
+      setRemoteSummary((summary) => summary ? { ...summary, [removed.type]: Math.max(0, Number(summary[removed.type] || 0) - decrement) } : summary);
+      setRemoteStats((stats) => stats ? {
+        ...stats,
+        totalCount: Math.max(0, Number(stats.totalCount || 0) - 1),
+        pendingCounts: removed.status === 'pending'
+          ? { ...stats.pendingCounts, [removed.type]: Math.max(0, Number(stats.pendingCounts?.[removed.type] || 0) - 1) }
+          : stats.pendingCounts,
+      } : stats);
+    }
+    const trashedRecord = { ...removed, deletedAt: new Date().toISOString() };
+    setRecords((current) => current.filter((item) => item.id !== id));
+    setDeletedRecords((current) => [trashedRecord, ...current.filter((item) => item.id !== id)]);
+    setLastDeleted(trashedRecord);
+    window.clearTimeout(toastTimer.current);
+    setToast('Record deleted');
+    setToastModule(removed.type);
+    toastTimer.current = window.setTimeout(() => {
+      setLastDeleted(null);
+      setToast('');
+      setToastModule('');
+    }, 5000);
+  };
+  const undoLastDelete = () => {
+    if (!lastDeleted) return;
+    window.clearTimeout(toastTimer.current);
+    restoreDeleted(lastDeleted)
+      .then(() => setLastDeleted(null))
+      .catch((error) => setApiError(error.message));
+  };
+
+  const resetFilters = () => {
+    setActiveModule('');
+    setStatusFilter('');
+    setPaymentModeFilter('');
+    setRange({ from: '', to: '' });
+    setSortBy('newest');
+    setSearch('');
+    setSelectedPerson(null);
+    setVisibleCount(PAGE_SIZE);
+  };
+  const showHome = () => {
+    resetFilters();
+    setPage('home');
+    setSearchOpen(false);
+    setFabOpen(false);
+  };
+  const navigate = (next) => {
+    if (next === 'home') {
+      showHome();
+      return;
+    }
+    setPage(next);
+    setFabOpen(false);
+    setSearchOpen(false);
+    setSearch('');
+  };
+  const hasActiveFilters = Boolean(
+    activeModule || statusFilter || paymentModeFilter ||
+    range.from || range.to || search.trim() || sortBy !== 'newest'
+  );
+  const updateDateRange = (key, value) => {
+    setRange((current) => ({ ...current, [key]: value }));
+  };
+  const showSearch = () => {
+    setPage('home');
+    setSearchOpen(true);
+    setFabOpen(false);
+  };
+  const openPerson = (record) => {
+    setSelectedPerson({ phone: normalizePhone(record.phone), name: record.name });
+    setActiveModule('');
+    setRange({ from: '', to: '' });
+    setSearch('');
+    setStatusFilter('');
+    setPaymentModeFilter('');
+    setSortBy('newest');
+    setPage('person');
+  };
+  const loadMore = async () => {
+    if (remoteMode) {
+      if (!remoteCursor || remoteLoading) return;
+      setRemoteLoading(true);
+      try {
+        const response = await fetch(getTransactionsUrl({
+          activeModule, range, search, amountSort, sortBy, selectedPerson, cursor: remoteCursor,
+          status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+          paymentMode: paymentModeFilter,
+        }), { credentials: 'include' });
+        const body = await response.json();
+        if (!response.ok || !body.success) throw new Error(body.message || 'Could not load more records.');
+        setRecords((current) => [...current, ...body.records.map(normalizeApiRecord)]);
+        setRemoteCursor(body.nextCursor);
+        setRemoteHasMore(Boolean(body.nextCursor));
+        setVisibleCount((count) => count + PAGE_SIZE);
+      } catch (error) {
+        setApiError(error.message);
+      } finally {
+        setRemoteLoading(false);
+      }
+      return;
+    }
+    setVisibleCount((count) => count + PAGE_SIZE);
+  };
+  const refreshCurrentView = async () => {
+    if (refreshing || remoteLoading) return;
+    setRefreshing(true);
+    if (!remoteMode) {
+      setRecords(readRecords());
+      setReminders(readReminders());
+      flashToast('Local data refreshed');
+      setRefreshing(false);
+      return;
+    }
+    setRemoteLoading(true);
+    try {
+      const response = await fetch(getTransactionsUrl({
+        activeModule, range, search, amountSort, sortBy, selectedPerson,
+        status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+        paymentMode: paymentModeFilter,
+      }), { credentials: 'include' });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not refresh transactions.');
+      setRecords(body.records.map(normalizeApiRecord));
+      setRemoteSummary(body.summary);
+      setRemoteStats({ totalCount: body.totalCount, pendingCounts: body.pendingCounts });
+      setRemoteCursor(body.nextCursor);
+      setRemoteHasMore(Boolean(body.nextCursor));
+      setVisibleCount(PAGE_SIZE);
+      setLastSync(new Date().toISOString());
+      setApiError('');
+      flashToast('Records refreshed');
+    } catch (error) {
+      setApiError(error.message);
+    } finally {
+      setRefreshing(false);
+      setRemoteLoading(false);
+    }
+  };
+  const postAuth = async (endpoint, payload) => {
+    const response = await fetch(`${API_BASE}/api/auth/${endpoint}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok || !body?.success) throw new Error(body?.message || 'The request could not be completed.');
+    if (['login', 'register', 'reset-password'].includes(endpoint) && (!body.user || typeof body.user.email !== 'string')) {
+      throw new Error('The server returned an incomplete sign-in response. Please try again.');
+    }
+    return body;
+  };
+  const fetchAllRemoteRecords = async () => {
+    const allRecords = [];
+    let cursor = null;
+    let pageCount = 0;
+    do {
+      const response = await fetch(getTransactionsUrl({
+        activeModule: '',
+        range: { from: '', to: '' },
+        search: '',
+        amountSort: '',
+        selectedPerson: null,
+        cursor,
+      }), { credentials: 'include' });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not export cloud records.');
+      allRecords.push(...body.records.map(normalizeApiRecord));
+      cursor = body.nextCursor;
+      pageCount += 1;
+      if (pageCount >= 1000 && cursor) throw new Error('Export stopped at 40,000 records. Narrow the export or contact support.');
+    } while (cursor);
+    return allRecords;
+  };
+  const downloadBlob = (content, filename, type) => {
+    const url = URL.createObjectURL(new Blob([content], { type }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const exportJsonBackup = async () => {
+    const exportRecords = remoteMode ? await fetchAllRemoteRecords() : records;
+    downloadBlob(JSON.stringify({
+      format: 'PaisaFlow',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      currency: 'INR',
+      records: exportRecords,
+      reminders,
+    }, null, 2), `paisaflow-backup-${today()}.json`, 'application/json');
+  };
+  const forceSync = async () => {
+    if (!remoteMode) {
+      setRecords(readRecords());
+      setReminders(readReminders());
+      flashToast('Local data refreshed');
+      return;
+    }
+    setRemoteLoading(true);
+    try {
+      const response = await fetch(getTransactionsUrl({
+        activeModule: '',
+        range: { from: '', to: '' },
+        search: '',
+        amountSort: '',
+        selectedPerson: null,
+      }), { credentials: 'include' });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not sync transactions.');
+      setRecords(body.records.map(normalizeApiRecord));
+      setRemoteSummary(body.summary);
+      setRemoteStats({ totalCount: body.totalCount, pendingCounts: body.pendingCounts });
+      setRemoteCursor(body.nextCursor);
+      setRemoteHasMore(Boolean(body.nextCursor));
+      setLastSync(new Date().toISOString());
+      setApiError('');
+      flashToast('Cloud records synced');
+    } catch (error) {
+      setApiError(error.message);
+    } finally {
+      setRemoteLoading(false);
+    }
+  };
+  const loadTrash = async () => {
+    if (!remoteMode) {
+      setDeletedRecords(readTrash().filter((item) => Date.now() - new Date(item.deletedAt).getTime() <= 30 * 86400000));
+      return;
+    }
+    const response = await fetch(`${API_BASE}/api/transactions/trash`, { credentials: 'include' });
+    const body = await response.json();
+    if (!response.ok || !body.success) throw new Error(body.message || 'Could not load recently deleted records.');
+    setDeletedRecords(body.records);
+  };
+  const openTrash = async () => {
+    setTrashLoading(true);
+    setTrashError('');
+    try {
+      await loadTrash();
+    } catch (error) {
+      setTrashError(error.message);
+    } finally {
+      setTrashLoading(false);
+    }
+  };
+  const restoreDeleted = async (record) => {
+    if (remoteMode) {
+      const response = await fetch(`${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/restore`, { method: 'POST', credentials: 'include' });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not restore this record.');
+      setRecords((current) => [normalizeApiRecord(body.record), ...current.filter((item) => item.id !== record.id)]);
+      setRemoteSummary((summary) => summary ? {
+        ...summary,
+        [record.type]: Number(summary[record.type] || 0) + (['collect', 'pay'].includes(record.type) ? record.remainingAmount ?? record.amount : record.amount),
+      } : summary);
+      setRemoteStats((stats) => stats ? {
+        ...stats,
+        totalCount: Number(stats.totalCount || 0) + 1,
+        pendingCounts: record.status === 'pending'
+          ? { ...stats.pendingCounts, [record.type]: Number(stats.pendingCounts?.[record.type] || 0) + 1 }
+          : stats.pendingCounts,
+      } : stats);
+    } else {
+      setRecords((current) => [record, ...current]);
+    }
+    setDeletedRecords((current) => current.filter((item) => item.id !== record.id));
+    flashToast('Record restored');
+  };
+  const permanentlyDelete = async (record) => {
+    if (remoteMode) {
+      const response = await fetch(`${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/permanent`, { method: 'DELETE', credentials: 'include' });
+      const body = await response.json();
+      if (!response.ok || !body.success) throw new Error(body.message || 'Could not permanently delete this record.');
+    }
+    setDeletedRecords((current) => current.filter((item) => item.id !== record.id));
+    flashToast('Record permanently deleted');
+  };
+  const updateProfile = async (details) => {
+    const response = await fetch(`${API_BASE}/api/auth/profile`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(details),
+    });
+    const body = await response.json();
+    if (!response.ok || !body.success) throw new Error(body.message || 'Could not update your profile.');
+    setAuthUser(body.user);
+    flashToast('Profile updated');
+  };
+  const openFullCsvExport = async () => {
+    try {
+      setRemoteLoading(true);
+      setCsvExportRecords(remoteMode ? await fetchAllRemoteRecords() : records);
+      setAccountCsvOpen(true);
+    } catch (error) {
+      setApiError(error.message);
+    } finally {
+      setRemoteLoading(false);
+    }
+  };
+  const importLocalBackup = (backup) => {
+    if (remoteMode) throw new Error('Switch to local mode to import a backup. Cloud account imports are not enabled.');
+    const incomingRecords = backup.records;
+    const incomingReminders = backup.reminders || [];
+    if (!Array.isArray(incomingRecords) || !Array.isArray(incomingReminders)) {
+      throw new Error('This backup must contain records and reminders arrays.');
+    }
+    if (incomingRecords.some((record) =>
+      !record || !Object.keys(MODULES).includes(record.type) || typeof record.name !== 'string' ||
+      !Number.isFinite(Number(record.amount)) || Number(record.amount) <= 0 ||
+      typeof record.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(record.date))) {
+      throw new Error('The backup contains a transaction with invalid type, name, amount, or date.');
+    }
+    setRecords((current) => [...new Map([...current, ...incomingRecords.map((record) => ({
+      ...record,
+      id: record.id || makeId(),
+      createdAt: Number(record.createdAt) || Date.now(),
+    }))].map((record) => [record.id, record])).values()]);
+    setReminders((current) => [...new Map([...current, ...incomingReminders.map((item) => ({
+      ...item,
+      id: item.id || makeId(),
+    }))].map((item) => [item.id, item])).values()]);
+    flashToast('Backup merged into this device');
+  };
+  const clearLocalData = () => {
+    setRecords([]);
+    setReminders([]);
+    setDeletedRecords([]);
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(REMINDERS_KEY);
+    localStorage.removeItem(TRASH_KEY);
+    flashToast('This device’s tracker data cleared');
+  };
+  const enablePinLock = async (pin) => {
+    if (!crypto.subtle) throw new Error('Secure local PIN storage is unavailable in this browser.');
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const saltHex = bytesToHex(salt);
+    const iterations = 150000;
+    const hash = await deriveLocalPinHash(pin, saltHex, iterations);
+    localStorage.setItem('money-tracker.pin-lock', JSON.stringify({ salt: saltHex, hash, iterations }));
+    setPinLockEnabled(true);
+    flashToast('Five-minute screen lock enabled');
+  };
+  const disablePinLock = () => {
+    localStorage.removeItem('money-tracker.pin-lock');
+    setPinLockEnabled(false);
+    setAppLocked(false);
+    setUnlockPin('');
+    setUnlockError('');
+  };
+  const unlockApp = async (event) => {
+    event.preventDefault();
+    try {
+      const saved = JSON.parse(localStorage.getItem('money-tracker.pin-lock') || 'null');
+      if (!saved?.salt || !saved?.hash || !Number.isInteger(saved.iterations)) {
+        throw new Error('Local PIN is unavailable. Disable it from storage or reload the app.');
+      }
+      const hash = await deriveLocalPinHash(unlockPin, saved.salt, saved.iterations);
+      if (hash !== saved.hash) {
+        setUnlockError('That PIN did not match.');
+        setUnlockPin('');
+        return;
+      }
+      setAppLocked(false);
+      setUnlockPin('');
+      setUnlockError('');
+    } catch (error) {
+      setUnlockError(error.message);
+    }
+  };
+  const startAuthenticatedSession = (body) => {
+    setAuthUser(body.user);
+    setRemoteMode(true);
+    setApiError('');
+  };
+  const signIn = async ({ email, password }) => {
+    const body = await postAuth('login', { email, password });
+    startAuthenticatedSession(body);
+  };
+  const sendOtp = (email, purpose) => postAuth('send-otp', { email, purpose });
+  const verifyOtp = (email, otp, purpose) => postAuth('verify-otp', { email, otp, purpose });
+  const sendEmailChangeOtp = (email) => postAuth('change-email/send-otp', { email });
+  const verifyEmailChangeOtp = (email, otp) => postAuth('change-email/verify-otp', { email, otp });
+  const changeEmail = async (email, verificationToken) => {
+    const body = await postAuth('change-email', { email, verificationToken });
+    setAuthUser(body.user);
+    flashToast('Sign-in email updated');
+  };
+  const signUp = async (details) => {
+    const body = await postAuth('register', details);
+    startAuthenticatedSession(body);
+  };
+  const resetPassword = async (details) => {
+    const body = await postAuth('reset-password', details);
+    startAuthenticatedSession(body);
+  };
+  const signOut = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
+      if (!response.ok) throw new Error('Could not end the cloud session. Please try again.');
+    } catch (error) {
+      setApiError(error instanceof TypeError ? 'Network unavailable — please try again.' : error?.message || 'Could not end the session.');
+    } finally {
+      setAuthUser(null);
+      setRemoteMode(false);
+      setRemoteSummary(null);
+      setRemoteStats(null);
+      setRecords(readRecords());
+      setApiError('');
+    }
+  };
+
+  const totalsCards = (
+    <div className="kpi-grid">
+      {Object.entries(MODULES).map(([type, meta]) => (
+        <div key={type} className={`kpi-card ${activeModule === type ? 'active' : ''}`} style={{ '--module': meta.color }}>
+          <span className="kpi-glow" aria-hidden="true" />
+          <motion.button
+            whileTap={{ scale: 0.97 }}
+            className="kpi-card-main"
+            type="button"
+            aria-pressed={activeModule === type}
+            onClick={() => setActiveModule((current) => current === type ? '' : type)}
+          >
+            <span className="kpi-top"><span>{meta.label}</span>{activeModule !== type && <b><IconFor type={type} /></b>}</span>
+            <strong>{rupees(totals[type])}</strong>
+          </motion.button>
+          {activeModule === type && <button className="kpi-clear" type="button" aria-label={`Clear ${meta.short} filter`} onClick={() => setActiveModule('')}><X size={15} /></button>}
+        </div>
+      ))}
+    </div>
+  );
+  const handleAmbientPointer = (event) => {
+    if (motionIsReduced || event.pointerType !== 'mouse') return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = ((event.clientX - bounds.left) / bounds.width - 0.5) * 22;
+    const y = ((event.clientY - bounds.top) / bounds.height - 0.5) * 22;
+    event.currentTarget.style.setProperty('--pointer-x', `${x}px`);
+    event.currentTarget.style.setProperty('--pointer-y', `${y}px`);
+  };
+  const stageMotion = motionIsReduced
+    ? { initial: { opacity: 0 }, animate: { opacity: 1 }, exit: { opacity: 0 } }
+    : {
+      initial: { opacity: 0, rotateY: 9, z: -70, scale: 0.975 },
+      animate: { opacity: 1, rotateY: 0, z: 0, scale: 1 },
+      exit: { opacity: 0, rotateY: -8, z: -65, scale: 0.98 },
+    };
+
+  return (
+    <div className={`money-app ${page === 'account' ? 'account-page-active' : ''} ${page === 'account' && !authUser ? 'auth-page-active' : ''} ${motionIsReduced ? 'motion-reduced' : ''}`} onPointerMove={handleAmbientPointer} onClick={(event) => {
+      if (fabOpen && !event.target.closest('.fab-wrap') && !event.target.closest('.transaction-sheet')) setFabOpen(false);
+    }}>
+      <div className="space-glow glow-a" /><div className="space-glow glow-b" /><div className="space-glow glow-c" />
+      {appLocked && <div className="pin-lock-overlay"><form onSubmit={unlockApp}><div className="identity-avatar"><span>🔐</span><small>LOCKED</small></div><span className="auth-kicker">PAISAFLOW PRIVACY LOCK</span><h1>Welcome back</h1><p>Enter your local PIN to continue.</p><input type="password" inputMode="numeric" autoComplete="current-password" value={unlockPin} onChange={(event) => setUnlockPin(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required aria-label="Local PIN" />{unlockError && <p className="form-error" role="alert">{unlockError}</p>}<button className="save-button" type="submit" disabled={unlockPin.length !== 6}>Unlock PaisaFlow</button></form></div>}
+      <header className={`top-status ${page === 'home' ? 'home-status' : ''}`}>
+        {page !== 'home' && remoteMode && <div><span className="status-dot" /> Cloud Sync <b>• {authUser?.name || 'Connected'}</b></div>}
+        <span>{new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</span>
+      </header>
+
+      <main className="app-main">
+        {apiError && <div className="api-error" role="status"><span>{apiError}</span><button onClick={() => setApiError('')} aria-label="Dismiss error"><X size={15} /></button></div>}
+        <AnimatePresence mode="wait">
+          {page === 'home' && (
+            <motion.section key="home" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
+              {totalsCards}
+              <div className="filter-panel">
+                {searchOpen && <label className="search-field">
+                  <Search size={17} aria-hidden="true" />
+                  <input id="global-search" ref={searchInputRef} className="search-input" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name, phone, note…" aria-label="Search transactions" />
+                  {search && <button type="button" className="search-clear" onClick={() => { setSearch(''); searchInputRef.current?.focus(); }} aria-label="Clear search"><X size={18} /></button>}
+                </label>}
+                <div className="filter-grid">
+                  <div className="filter-control"><SciFiSelect label="Transaction type" tone={MODULES[activeModule]?.color} value={activeModule} onChange={setActiveModule} options={[
+                    { value: '', label: 'All Transactions' }, { value: 'income', label: 'Earnings' }, { value: 'expenditure', label: 'Expenditure' }, { value: 'collect', label: 'To Collect' }, { value: 'pay', label: 'To Pay' },
+                  ]} /></div>
+                  <div className="filter-control"><SciFiSelect label="Payment status" emptyLabel="Payment status" value={statusFilter} onChange={setStatusFilter} options={[
+                    { value: '', label: 'All Status' }, { value: 'pending', label: 'Pending' }, { value: 'settled', label: 'Settled / Completed' }, { value: 'overdue', label: 'Overdue' },
+                  ]} /></div>
+                  <div className="filter-control"><SciFiSelect label="Sort" displayPrefix="↑↓" value={sortBy} onChange={setSortBy} options={[
+                    { value: 'newest', label: 'Latest' }, { value: 'oldest', label: 'Oldest First' }, { value: 'amount-high', label: 'Amount: High → Low' }, { value: 'amount-low', label: 'Amount: Low → High' }, { value: 'name', label: 'Name: A → Z' },
+                  ]} /></div>
+                  <div className="filter-control"><SciFiSelect label="Payment mode" emptyLabel="Payment mode" value={paymentModeFilter} onChange={setPaymentModeFilter} options={[
+                    { value: '', label: 'All Modes' }, { value: 'UPI', label: 'UPI' }, { value: 'Cash', label: 'Cash' }, { value: 'Cheque', label: 'Cheque' },
+                  ]} /></div>
+                  <div className="filter-control"><DatePicker displayPrefix="From" label="From Date" tone={MODULES[activeModule]?.color} value={range.from} max={range.to || undefined} onChange={(value) => updateDateRange('from', value)} /></div>
+                  <div className="filter-control"><DatePicker displayPrefix="To" label="To Date" tone={MODULES[activeModule]?.color} value={range.to} min={range.from || undefined} onChange={(value) => updateDateRange('to', value)} /></div>
+                </div>
+                <div className="filter-actions">
+                  {hasActiveFilters && <button type="button" className="reset-filters" onClick={resetFilters}><RotateCcw size={14} />Reset filters</button>}
+                  <button type="button" className="icon-button" onClick={() => setCsvOpen(true)} aria-label="Download filtered transactions as CSV"><Download size={18} /><span>Download CSV</span></button>
+                </div>
+              </div>
+              <div className="feed-heading">
+                <div><span>Activity</span><h1>{activeModule ? MODULES[activeModule].label : 'All Transactions'}</h1></div>
+                <div className="feed-count-actions">
+                  <b>{filtered.length} {filtered.length === 1 ? 'record' : 'records'}</b>
+                  <RecordRefreshButton refreshing={refreshing || (remoteMode && remoteLoading)} onRefresh={refreshCurrentView} />
+                </div>
+              </div>
+              <TransactionList records={filtered.slice(0, visibleCount)} onOpen={openPerson} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} emptyType={activeModule} />
+              {(remoteMode ? remoteHasMore : filtered.length > visibleCount) && <button className="load-more" onClick={loadMore} disabled={remoteLoading}>{remoteLoading ? 'Loading…' : 'Load 40 more'}</button>}
+            </motion.section>
+          )}
+
+          {page === 'person' && (
+            <motion.section key="person" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
+              <button className="back-button" onClick={() => navigate('home')}>← Back</button>
+              <PersonLedger records={filtered} person={selectedPerson?.name || ''} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} refreshing={refreshing || (remoteMode && remoteLoading)} onRefresh={refreshCurrentView} />
+              {remoteMode && remoteHasMore && <button className="load-more" onClick={loadMore} disabled={remoteLoading}>{remoteLoading ? 'Loading…' : 'Load 40 more'}</button>}
+            </motion.section>
+          )}
+
+          {page === 'reminder' && (
+            <motion.section key="reminder" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
+              <div className="page-title"><div><span>Scheduled alerts</span><h1>Reminders</h1></div><button className="circle-add" onClick={() => setFormType('reminder')}><Plus /></button></div>
+              <ReminderPage records={records} reminders={reminders} />
+            </motion.section>
+          )}
+
+          {page === 'history' && (
+            <motion.section key="history" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
+              <div className="page-title"><div><span>Complete ledger</span><h1>History</h1></div><button className="icon-button" onClick={() => setCsvOpen(true)}><Download size={18} /></button></div>
+              <TransactionList records={filtered.slice(0, visibleCount)} onOpen={openPerson} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} />
+              {(remoteMode ? remoteHasMore : filtered.length > visibleCount) && <button className="load-more" onClick={loadMore} disabled={remoteLoading}>{remoteLoading ? 'Loading…' : 'Load 40 more'}</button>}
+            </motion.section>
+          )}
+
+          {page === 'account' && (
+            <motion.section key="account" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
+              <AccountPage user={authUser} apiError={apiError} records={records} reminders={reminders} deletedRecords={deletedRecords} remoteStats={remoteStats} remoteMode={remoteMode} remoteLoading={remoteLoading} lastSync={lastSync} preferences={preferences} onPreferencesChange={setPreferences} lowPower3D={lowPower3D} onLowPower3DChange={setLowPower3D} reducedMotion3D={reducedMotion3D} onReducedMotion3DChange={setReducedMotion3D} pinLockEnabled={pinLockEnabled} onEnablePinLock={enablePinLock} onDisablePinLock={disablePinLock} onRequestConfirm={setConfirmation} onLockNow={() => setAppLocked(true)} onBackToTracker={() => navigate('home')} onSignIn={signIn} onSignUp={signUp} onSendOtp={sendOtp} onVerifyOtp={verifyOtp} onResetPassword={resetPassword} onSignOut={signOut} onUpdateProfile={updateProfile} onSendEmailChangeOtp={sendEmailChangeOtp} onVerifyEmailChangeOtp={verifyEmailChangeOtp} onChangeEmail={changeEmail} onForceSync={forceSync} onExportCsv={openFullCsvExport} onExportJson={exportJsonBackup} onImportBackup={importLocalBackup} onOpenTrash={openTrash} trashLoading={trashLoading} trashError={trashError} onRestoreDeleted={restoreDeleted} onPermanentlyDelete={permanentlyDelete} onClear={clearLocalData} silent={silent} onSilentChange={(value) => { setSilent(value); localStorage.setItem('money-tracker.silent', String(value)); }} />
+            </motion.section>
+          )}
+        </AnimatePresence>
+      </main>
+
+      <AnimatePresence>
+        {effect && <motion.div
+          key={effect.id}
+          className={`submission-effect ${effect.type} ${effect.kind || ''}`}
+          style={{ '--module': MODULES[effect.type].color }}
+          initial={motionIsReduced ? { opacity: 0 } : { opacity: 0, scale: 0.2, rotateX: 65, z: -80 }}
+          animate={{ opacity: 1 }}
+          exit={motionIsReduced ? { opacity: 0 } : { opacity: 0, scale: 1.65, rotateY: 170, z: 90 }}
+        >
+          {(effect.type === 'income' || (effect.kind === 'settlement' && effect.type === 'collect')) && Array.from({ length: 14 }, (_, index) => <i key={index} style={{ '--i': index }}>₹</i>)}
+          {(effect.type !== 'income' || effect.kind === 'settlement') && <i className="energy-core" />}
+        </motion.div>}
+      </AnimatePresence>
+
+      {createPortal(<>
+        <div className={`fab-wrap ${dockShouldYield ? 'dock-obscured' : ''}`} ref={fabWrapRef}>
+          <AnimatePresence>
+            {fabOpen && (
+              <motion.div id="add-transaction-menu" className={`fab-menu ${motionIsReduced ? 'motion-reduced-menu' : ''}`} role="group" aria-label="Choose transaction type" initial={motionIsReduced ? { opacity: 0 } : { opacity: 0, rotateX: -26, y: 16, z: -16 }} animate={motionIsReduced ? { opacity: 1 } : { opacity: 1, rotateX: 0, y: 0, z: 0 }} exit={motionIsReduced ? { opacity: 0, transition: { duration: 0.08 } } : { opacity: 0, rotateX: -18, y: 12, z: -12, transition: { duration: 0.12, ease: 'easeOut' } }} transition={motionIsReduced ? { duration: 0.08 } : { type: 'spring', stiffness: 280, damping: 24 }}>
+                {Object.entries(MODULES).map(([type, meta], index) => {
+                  const ActionIcon = ACTION_ICONS[type];
+                  return <motion.button type="button" key={type} style={{ '--module': meta.color }} initial={motionIsReduced ? { opacity: 0 } : { y: 20, opacity: 0, scale: 0.78, rotateX: -28, z: -16 }} animate={motionIsReduced ? { opacity: 1 } : { y: 0, opacity: 1, scale: 1, rotateX: 0, z: 0 }} exit={motionIsReduced ? { opacity: 0, transition: { duration: 0.08 } } : { y: 12, opacity: 0, scale: 0.84, transition: { duration: 0.1, ease: 'easeOut' } }} transition={motionIsReduced ? { duration: 0.08 } : { delay: index * 0.045, type: 'spring', stiffness: 360, damping: 22 }} onClick={() => { setFormType(type); setFabOpen(false); }}>
+                    <i><ActionIcon size={16} aria-hidden="true" /></i><span>{meta.short}</span>
+                  </motion.button>;
+                })}
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <motion.button type="button" className={`fab ${fabOpen ? 'open' : ''}`} whileTap={motionIsReduced ? undefined : { scale: 0.88, rotateZ: 12 }} animate={{ rotate: fabOpen && !motionIsReduced ? 45 : 0 }} transition={motionIsReduced ? { duration: 0 } : { type: 'spring', stiffness: 320, damping: 20 }} onClick={() => setFabOpen((open) => !open)} aria-label={fabOpen ? 'Close add menu' : 'Add transaction'} aria-expanded={fabOpen} aria-controls="add-transaction-menu"><Plus /></motion.button>
+        </div>
+
+        <nav className={`bottom-nav ${dockShouldYield ? 'dock-obscured' : ''} ${motionIsReduced ? 'motion-reduced-dock' : ''}`} aria-label="Primary navigation">
+          {[
+            ['home', 'Home', Home], ['search', 'Search', Search], ['reminder', 'Reminder', Bell], ['history', 'History', History], ['account', 'Account', CircleUserRound],
+          ].map(([key, label, Icon]) => {
+            const active = key === 'search' ? page === 'home' && searchOpen : page === key && !searchOpen;
+            const onClick = key === 'home' ? showHome : key === 'search' ? showSearch : () => navigate(key);
+            return <button type="button" key={key} className={active ? 'active' : ''} aria-label={label} aria-current={active ? 'page' : undefined} onClick={onClick}>
+              <Icon size={21} /><span>{label}</span>{key === 'reminder' && <i className="notify-dot" />}
+            </button>;
+          })}
+        </nav>
+      </>, document.body)}
+
+      <AnimatePresence>
+        {formType && <TransactionForm key={`transaction-form-${formType}`} type={formType} defaultPaymentMode={preferences.paymentMode || 'UPI'} onClose={() => setFormType('')} onSave={saveRecord} records={records} onReminderSave={(reminder) => {
+          setReminders((current) => [{ ...reminder, id: makeId() }, ...current]);
+          setFormType('');
+          flashToast('Reminder added');
+        }} />}
+        {settlementRecord && <SettlementForm key={`settlement-${settlementRecord.id}`} record={settlementRecord} onClose={() => setSettlementRecord(null)} onSave={(settlement) => settleRecord(settlementRecord, settlement)} />}
+        {csvOpen && <CsvModal key="filtered-csv" records={filtered} onClose={() => setCsvOpen(false)} />}
+        {accountCsvOpen && <CsvModal key="account-csv" records={csvExportRecords} showTypeSelection onClose={() => setAccountCsvOpen(false)} />}
+        {confirmation && <ConfirmationModal confirmation={confirmation} onCancel={() => setConfirmation(null)} onConfirm={confirmPendingAction} />}
+        {toast && <motion.div key="tracker-toast" className="toast" style={{ '--module': MODULES[toastModule]?.color || '#10B981' }} initial={{ y: 30, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }}>{toast}{lastDeleted && <button onClick={undoLastDelete}>Undo</button>}</motion.div>}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function TransactionList({ records, onOpen, onDelete, onRequestConfirm, onSettled, reducedMotion = false, flippingRecordId, emptyType = '' }) {
+  if (!records.length) return <div className="empty-state" style={{ '--empty-tone': MODULES[emptyType]?.color || '#00E5FF' }}><div className="empty-orb" aria-hidden="true"><span>₹</span></div><h3>No records found</h3><p>Try another filter or add a transaction.</p></div>;
+  return <div className="transaction-list">
+    {records.map((item, index) => {
+      const meta = MODULES[item.type];
+      const isSettlement = ['collect', 'pay'].includes(item.type);
+      const settled = isSettlement && ['settled', 'completed'].includes(item.status);
+      const requestDelete = () => onRequestConfirm({
+        title: 'Delete this transaction?',
+        message: `Delete ${item.name || 'this transaction'}? You can undo it for 5 seconds.`,
+        confirmLabel: 'Delete transaction',
+        onConfirm: () => onDelete(item.id),
+      });
+      return <motion.article className={`transaction-row ${flippingRecordId === item.id && !reducedMotion ? 'is-flipping' : ''} ${settled && !reducedMotion ? 'is-settled' : ''}`} key={item.id} style={{ '--module': meta.color }} initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 20, z: -35, rotateX: -13, scale: 0.94 }} whileInView={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, z: 0, rotateX: 0, scale: 1 }} viewport={{ once: true, amount: 0.15 }} transition={{ delay: reducedMotion ? 0 : Math.min(index * 0.018, 0.2), type: 'spring', stiffness: 160, damping: 22 }}>
+        <div className="transaction-inner">
+          <div className="transaction-face transaction-face-front">
+            <button className="row-main" onClick={() => onOpen(item)}>
+              <span className="row-avatar">{item.name?.[0]?.toUpperCase() || '?'}</span>
+              <span className="row-copy"><b>{item.name || 'Unnamed'}</b><small>{item.phone || 'No mobile'} • {item.date}</small>{isSettlement && <small className="row-state">{settled ? 'Settled' : item.dueDate && item.dueDate < today() ? 'Overdue' : 'Pending'}</small>}</span>
+            </button>
+            <div className="row-end"><b>{rupees(isSettlement ? (item.remainingAmount ?? item.amount) : item.amount)}</b><RowActions item={item} isSettlement={isSettlement} settled={settled} onSettled={onSettled} onRequestDelete={requestDelete} /></div>
+          </div>
+          {isSettlement && <div className="transaction-face transaction-face-back">
+            <button className="row-main" onClick={() => onOpen(item)}><span className="row-avatar"><Check size={18} /></span><span className="row-copy"><b>{item.name || 'Unnamed'}</b><small>{item.date} · {rupees(item.amount)} original amount</small></span></button>
+            <div className="row-end"><span className="settled-pill">SETTLED</span><button type="button" className="row-delete" aria-label={`Delete ${item.name || 'transaction'}`} onClick={requestDelete}><Trash2 size={16} /></button></div>
+          </div>}
+        </div>
+      </motion.article>;
+    })}
+  </div>;
+}
+
+function RecordRefreshButton({ refreshing, onRefresh }) {
+  return <button
+    type="button"
+    className="record-refresh"
+    onClick={onRefresh}
+    disabled={refreshing}
+    aria-label="Refresh records"
+    title="Refresh records"
+  >
+    {refreshing ? <LoaderCircle className="animate-spin" size={15} /> : <RefreshCw size={15} />}
+  </button>;
+}
+
+function RowActions({ item, isSettlement, settled, onSettled, onRequestDelete }) {
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const [open, setOpen] = useState(false);
+  const position = usePopupPosition(open, triggerRef, 168, 112);
+  const close = (restoreFocus = true) => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus();
+  };
+  useEffect(() => {
+    if (!open) return undefined;
+    const onOutside = (event) => {
+      if (!triggerRef.current?.contains(event.target) && !menuRef.current?.contains(event.target)) setOpen(false);
+    };
+    const onEscape = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+    };
+    document.addEventListener('pointerdown', onOutside);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onOutside);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [open]);
+  return <>
+    <button
+      ref={triggerRef}
+      type="button"
+      className="row-actions-trigger"
+      aria-label={`More actions for ${item.name || 'transaction'}`}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      onClick={() => setOpen((current) => !current)}
+    ><MoreVertical size={18} /></button>
+    {open && position && createPortal(<div ref={menuRef} className="row-menu" role="menu" style={{ ...position, '--module': MODULES[item.type].color }}>
+      {isSettlement && !settled && <button type="button" role="menuitem" onClick={() => { close(false); onSettled(item); }}><Check size={15} />Settle</button>}
+      <button type="button" role="menuitem" onClick={() => { close(false); onRequestDelete(); }}><Trash2 size={15} />Delete</button>
+    </div>, document.body)}
+  </>;
+}
+
+function TransactionForm({ type, defaultPaymentMode = 'UPI', onClose, onSave, records, onReminderSave }) {
+  const meta = type === 'reminder' ? { label: 'New Reminder', color: '#38BDF8' } : MODULES[type];
+  const [draft, setDraft] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem(`draft-${type}`) || '{}'); } catch { return {}; }
+  });
+  const [contactOpen, setContactOpen] = useState(false);
+  const [contactSearch, setContactSearch] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  useEffect(() => sessionStorage.setItem(`draft-${type}`, JSON.stringify(draft)), [draft, type]);
+  const set = (key, value) => setDraft((d) => ({ ...d, [key]: value }));
+  const categories = type === 'income' ? ['Salary','Freelance','Business','Bonus','Gift','Refund','Other']
+    : type === 'expenditure' ? ['Food','Travel','Rent','Bills','Shopping','Health','Education','Entertainment','Other']
+    : ['Loan','Family','Business','Other'];
+
+  const save = async (event) => {
+    event.preventDefault();
+    const rawAmount = String(draft.amount || '').replace(/,/g, '');
+    const amount = Number(rawAmount);
+    if (!draft.name?.trim() || !/^\d+(?:\.\d{1,2})?$/.test(rawAmount) || !Number.isFinite(amount) || amount <= 0) {
+      setSaveError('Enter a name and a positive amount with no more than two decimal places.');
+      return;
+    }
+    const shouldRemind = (type === 'collect' || type === 'pay') && Boolean(draft.remindMe);
+    if (shouldRemind && (!draft.dueDate || draft.dueDate < (draft.date || today()))) {
+      setSaveError('Choose a due date on or after the On Date, or turn off “Remind me”.');
+      return;
+    }
+    if (shouldRemind && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+    setSaving(true);
+    setSaveError('');
+    try {
+      await onSave({
+        type, name: draft.name.trim(), phone: sanitizeMobile(draft.phone),
+        amount, paymentMode: draft.paymentMode || defaultPaymentMode, category: draft.category || categories[0],
+        date: draft.date || today(), dueDate: shouldRemind ? (draft.dueDate || '') : '', status: type === 'collect' || type === 'pay' ? 'pending' : 'completed',
+        note: draft.note || '', time: draft.time || '', remindMe: shouldRemind,
+      });
+      sessionStorage.removeItem(`draft-${type}`);
+    } catch (error) {
+      setSaveError(error.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const pickContact = async () => {
+    if (navigator.contacts?.select) {
+      try {
+        const contacts = await navigator.contacts.select(['name', 'tel'], { multiple: false });
+        const contact = contacts?.[0];
+        if (contact) setDraft((d) => ({ ...d, name: contact.name?.[0] || d.name, phone: sanitizeMobile(contact.tel?.[0] || d.phone) }));
+        else setContactOpen(true);
+      } catch {
+        setContactOpen(true);
+      }
+    } else {
+      setContactOpen(true);
+    }
+  };
+
+  if (type === 'reminder') return <ReminderForm onClose={onClose} onSave={onReminderSave} />;
+  const savedContacts = [...new Map(records.filter((item) => item.name).map((item) => [
+    normalizePhone(item.phone) || item.name.toLowerCase(),
+    { name: item.name, phone: item.phone || '' },
+  ])).values()].filter((item) => `${item.name} ${item.phone}`.toLowerCase().includes(contactSearch.toLowerCase()));
+  return <motion.div className="sheet-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <motion.form className="transaction-sheet" style={{ '--module': meta.color }} onClick={(event) => event.stopPropagation()} onSubmit={save} initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }} transition={{ type: 'spring', damping: 28, stiffness: 260 }}>
+      <div className="sheet-grip" /><div className="sheet-head"><div><span>New entry</span><h2>{meta.short}</h2></div><button type="button" aria-label="Close transaction form" onClick={onClose}><X /></button></div>
+      <div className="form-grid">
+        <label>Name<input value={draft.name || ''} onChange={(e) => set('name', e.target.value)} placeholder="Enter name" required /></label>
+        <label>Mobile Number<input inputMode="numeric" maxLength={10} value={sanitizeMobile(draft.phone)} onChange={(e) => set('phone', sanitizeMobile(e.target.value))} onPaste={(event) => { event.preventDefault(); set('phone', sanitizeMobile(event.clipboardData.getData('text'))); }} placeholder="10-digit mobile number" /></label>
+        <button type="button" className="contact-button" onClick={pickContact}><ContactRound size={18} /> Pick from contacts</button>
+        <label>Amount<input inputMode="decimal" value={draft.amount || ''} onChange={(e) => set('amount', e.target.value.replace(/[^\d.]/g, ''))} placeholder="0.00" required /></label>
+        <label>Payment Mode<SciFiSelect tone={meta.color} label="Payment mode" value={draft.paymentMode || defaultPaymentMode} onChange={(value) => set('paymentMode', value)} options={['UPI', 'Cash', 'Cheque']} /></label>
+        <label>{type === 'income' ? 'Source' : type === 'expenditure' ? 'Category' : 'From'}<SciFiSelect tone={meta.color} label={type === 'income' ? 'Source' : type === 'expenditure' ? 'Category' : 'From'} value={draft.category || categories[0]} onChange={(value) => set('category', value)} options={categories} /></label>
+        {type === 'collect' || type === 'pay' ? <>
+          <label>On Date<DatePicker tone={meta.color} label="On Date" value={draft.date || today()} onChange={(value) => setDraft((current) => ({ ...current, date: value, dueDate: current.dueDate && current.dueDate < value ? '' : current.dueDate }))} /></label>
+          <label className="check-label"><input type="checkbox" checked={!!draft.remindMe} onChange={(event) => setDraft((current) => ({ ...current, remindMe: event.target.checked, dueDate: event.target.checked ? current.dueDate : '' }))} /> Remind me</label>
+          {draft.remindMe && <label>Due Date<DatePicker tone={meta.color} label="Due Date" value={draft.dueDate || ''} min={draft.date || today()} onChange={(value) => set('dueDate', value)} /></label>}
+        </> : <>
+          <label>On Date<DatePicker tone={meta.color} label="On Date" value={draft.date || today()} onChange={(value) => set('date', value)} /></label>
+          <button type="button" className="today-button" onClick={() => { set('date', today()); set('time', new Date().toTimeString().slice(0, 5)); }}>Today</button>
+        </>}
+        <label className="note-field"><span><Pencil size={15} /> Note</span><textarea value={draft.note || ''} onChange={(e) => set('note', e.target.value)} placeholder="Optional details or #tag" /></label>
+      </div>
+      {saveError && <p className="form-error">{saveError}</p>}
+      <button className="save-button" type="submit" disabled={saving}>{saving ? 'Saving…' : `Save ${meta.short}`}</button>
+      {contactOpen && <div className="contact-overlay" onClick={(event) => { if (event.target === event.currentTarget) setContactOpen(false); }}><div className="contact-dialog" onClick={(event) => event.stopPropagation()}>
+        <div className="sheet-head"><div><span>Saved contacts</span><h2>Choose a person</h2></div><button type="button" aria-label="Close contacts" onClick={() => setContactOpen(false)}><X /></button></div>
+        <input className="contact-search" value={contactSearch} onChange={(event) => setContactSearch(event.target.value)} placeholder="Search name or number" autoFocus />
+        <div className="contact-results">{savedContacts.map((contact) => <button type="button" key={`${contact.name}-${contact.phone}`} onClick={() => { setDraft((d) => ({ ...d, name: contact.name, phone: sanitizeMobile(contact.phone) })); setContactOpen(false); }}>
+          <span className="row-avatar">{contact.name[0].toUpperCase()}</span><span>{contact.name}<small>{contact.phone || 'No number saved'}</small></span><Check size={17} />
+        </button>)}
+          {!savedContacts.length && <p className="muted">No saved contacts yet. Enter the details manually or use the device contact picker on a supported browser.</p>}
+        </div>
+        <button type="button" className="done-button" onClick={() => setContactOpen(false)}>Done</button>
+      </div></div>}
+    </motion.form>
+  </motion.div>;
+}
+
+function SettlementForm({ record, onClose, onSave }) {
+  const [amount, setAmount] = useState(String(record.remainingAmount ?? record.amount));
+  const [paymentMode, setPaymentMode] = useState(record.paymentMode || 'UPI');
+  const [date, setDate] = useState(today());
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const remaining = Number(record.remainingAmount ?? record.amount);
+  const submit = async (event) => {
+    event.preventDefault();
+    const paid = Number(amount);
+    if (!Number.isFinite(paid) || paid <= 0 || Math.round(paid * 100) > Math.round(remaining * 100)) {
+      setError('Enter an amount above zero and no greater than the remaining balance.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await onSave({ amount: paid, paymentMode, date, note });
+    } catch (saveError) {
+      setError(saveError.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <motion.div className="sheet-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <motion.form className="small-sheet" onClick={(event) => event.stopPropagation()} onSubmit={submit} initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }}>
+      <div className="sheet-grip" /><div className="sheet-head"><div><span>{record.type === 'collect' ? 'Payment received' : 'Payment made'}</span><h2>Record settlement</h2></div><button type="button" aria-label="Close settlement" onClick={onClose}><X /></button></div>
+      <div className="net-card" style={{ '--module': MODULES[record.type].color }}><span>Outstanding balance</span><strong>{rupees(remaining)}</strong></div>
+      <div className="form-grid">
+        <label>Amount received/paid<input type="number" min="0.01" max={remaining} step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
+        <label>Payment mode<SciFiSelect tone={MODULES[record.type].color} label="Payment mode" value={paymentMode} onChange={setPaymentMode} options={['UPI', 'Cash', 'Cheque']} /></label>
+        <label>On Date<DatePicker tone={MODULES[record.type].color} label="On Date" value={date} onChange={setDate} /></label>
+        <label>Note<input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Optional" /></label>
+      </div>
+      {error && <p className="form-error">{error}</p>}
+      <button className="save-button" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settlement'}</button>
+    </motion.form>
+  </motion.div>;
+}
+
+function ReminderForm({ onClose, onSave }) {
+  const [title, setTitle] = useState('');
+  const [date, setDate] = useState(today());
+  const [time, setTime] = useState('09:00');
+  return <motion.div className="sheet-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <motion.form className="small-sheet" onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission(); onSave({ title: title.trim(), date, time }); }} initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }}>
+      <div className="sheet-grip" /><div className="sheet-head"><div><span>New alert</span><h2>Add Reminder</h2></div><button type="button" aria-label="Close reminder form" onClick={onClose}><X /></button></div>
+      <label>Title<input value={title} onChange={(e) => setTitle(e.target.value)} required /></label>
+      <div className="form-grid"><label>On Date<DatePicker label="On Date" value={date} onChange={setDate} /></label><label>Time<input type="time" value={time} onChange={(e) => setTime(e.target.value)} /></label></div>
+      <button className="save-button" type="submit">Add Reminder</button>
+    </motion.form>
+  </motion.div>;
+}
+
+function ReminderPage({ records, reminders }) {
+  const dueItems = records.filter((item) => (item.type === 'collect' || item.type === 'pay') && item.remindMe && item.dueDate && item.status !== 'settled')
+    .map((item) => ({ ...item, reminderDate: item.dueDate, title: item.type === 'collect' ? `Collect from ${item.name}` : `Pay ${item.name}`, reminderAmount: item.remainingAmount ?? item.amount }));
+  const allReminders = [...reminders.map((item) => ({ ...item, reminderDate: item.date })), ...dueItems]
+    .sort((a, b) => a.reminderDate.localeCompare(b.reminderDate));
+  if (!allReminders.length) return <div className="empty-state" style={{ '--empty-tone': '#B84DFF' }}><div className="empty-orb" aria-hidden="true"><Bell size={24} /></div><h3>No due reminders</h3><p>Due-date reminders will appear here.</p></div>;
+  return <div className="reminder-list">{allReminders.map((item) => <article key={item.id} style={{ '--module': MODULES[item.type]?.color || '#38BDF8' }}>
+    <span className="ring"><Bell size={18} /></span><div><b>{item.title || item.name}</b><small>{item.reminderDate}{item.time ? ` • ${item.time}` : ''}</small></div><strong>{item.reminderAmount ? rupees(item.reminderAmount) : 'Reminder'}</strong>
+  </article>)}</div>;
+}
+
+function PersonLedger({ records, person, onDelete, onRequestConfirm, onSettled, reducedMotion, flippingRecordId, refreshing, onRefresh }) {
+  const [dateRange, setDateRange] = useState({ from: '', to: '' });
+  const [paymentMode, setPaymentMode] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState('');
+  const [sortByAmount, setSortByAmount] = useState('newest');
+  const visibleRecords = useMemo(() => {
+    let result = records.filter((record) => record.status !== 'deleted');
+    if (dateRange.from) result = result.filter((record) => record.date >= dateRange.from);
+    if (dateRange.to) result = result.filter((record) => record.date <= dateRange.to);
+    if (paymentMode) result = result.filter((record) => record.paymentMode === paymentMode);
+    if (paymentStatus === 'pending') result = result.filter((record) => record.status === 'pending');
+    if (paymentStatus === 'settled') result = result.filter((record) => ['settled', 'completed'].includes(record.status));
+    if (paymentStatus === 'overdue') result = result.filter((record) => record.status === 'pending' && record.dueDate && record.dueDate < today());
+    result.sort((first, second) => {
+      if (sortByAmount === 'amount-high') return Number(second.amount) - Number(first.amount);
+      if (sortByAmount === 'amount-low') return Number(first.amount) - Number(second.amount);
+      return second.date.localeCompare(first.date) || Number(second.createdAt || 0) - Number(first.createdAt || 0);
+    });
+    return result;
+  }, [records, dateRange, paymentMode, paymentStatus, sortByAmount]);
+  const collect = records.filter((r) => r.type === 'collect').reduce((s, r) => s + Number(r.remainingAmount ?? (r.status === 'settled' ? 0 : r.amount)), 0);
+  const pay = records.filter((r) => r.type === 'pay').reduce((s, r) => s + Number(r.remainingAmount ?? (r.status === 'settled' ? 0 : r.amount)), 0);
+  const balanceModule = collect >= pay ? 'collect' : 'pay';
+  return <>
+    <div className="person-head"><span className="person-avatar">{String(person).charAt(0).toUpperCase()}</span><div><span>Person ledger</span><h1>{records[0]?.name || person}</h1></div></div>
+    <div className="net-card" style={{ '--module': MODULES[balanceModule].color }}><span>Net balance</span><strong>{collect >= pay ? `${rupees(collect - pay)} to collect` : `${rupees(pay - collect)} to pay`}</strong></div>
+    <div className="filter-grid person-filter-grid" role="group" aria-label="Filter this person's ledger">
+      <div className="filter-control"><DatePicker displayPrefix="From" label="From date" value={dateRange.from} max={dateRange.to || undefined} onChange={(value) => setDateRange((current) => ({ ...current, from: value }))} /></div>
+      <div className="filter-control"><DatePicker displayPrefix="To" label="To date" value={dateRange.to} min={dateRange.from || undefined} onChange={(value) => setDateRange((current) => ({ ...current, to: value }))} /></div>
+      <div className="filter-control"><SciFiSelect label="Payment mode" emptyLabel="Payment mode" value={paymentMode} onChange={setPaymentMode} options={[
+        { value: '', label: 'All Modes' }, { value: 'UPI', label: 'UPI' }, { value: 'Cash', label: 'Cash' }, { value: 'Cheque', label: 'Cheque' },
+      ]} /></div>
+      <div className="filter-control"><SciFiSelect label="Payment status" emptyLabel="Payment status" value={paymentStatus} onChange={setPaymentStatus} options={[
+        { value: '', label: 'All Status' }, { value: 'pending', label: 'Pending' }, { value: 'settled', label: 'Settled / Completed' }, { value: 'overdue', label: 'Overdue' },
+      ]} /></div>
+      <div className="filter-control"><SciFiSelect label="Amount sort" displayPrefix="↑↓" value={sortByAmount} onChange={setSortByAmount} options={[
+        { value: 'newest', label: 'Latest' }, { value: 'amount-high', label: 'Amount: High → Low' }, { value: 'amount-low', label: 'Amount: Low → High' },
+      ]} /></div>
+    </div>
+    <div className="ledger-record-count">
+      <b>{visibleRecords.length} {visibleRecords.length === 1 ? 'record' : 'records'}</b>
+      <RecordRefreshButton refreshing={refreshing} onRefresh={onRefresh} />
+    </div>
+    <TransactionList records={visibleRecords} onOpen={() => {}} onDelete={onDelete} onRequestConfirm={onRequestConfirm} onSettled={onSettled} reducedMotion={reducedMotion} flippingRecordId={flippingRecordId} />
+  </>;
+}
+
+function AccountPage({
+  user,
+  apiError,
+  records,
+  reminders,
+  deletedRecords,
+  remoteStats,
+  remoteMode,
+  remoteLoading,
+  lastSync,
+  preferences,
+  onPreferencesChange,
+  lowPower3D,
+  onLowPower3DChange,
+  reducedMotion3D,
+  onReducedMotion3DChange,
+  pinLockEnabled,
+  onEnablePinLock,
+  onDisablePinLock,
+  onRequestConfirm,
+  onLockNow,
+  onBackToTracker,
+  onSignIn,
+  onSignUp,
+  onSendOtp,
+  onVerifyOtp,
+  onResetPassword,
+  onSignOut,
+  onUpdateProfile,
+  onSendEmailChangeOtp,
+  onVerifyEmailChangeOtp,
+  onChangeEmail,
+  onForceSync,
+  onExportCsv,
+  onExportJson,
+  onImportBackup,
+  onOpenTrash,
+  trashLoading,
+  trashError,
+  onRestoreDeleted,
+  onPermanentlyDelete,
+  silent,
+  onSilentChange,
+  onClear,
+}) {
+  const [mode, setMode] = useState('signin');
+  const [step, setStep] = useState('details');
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [otp, setOtp] = useState('');
+  const [verificationToken, setVerificationToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [profileName, setProfileName] = useState(user?.name || '');
+  const [profilePhone, setProfilePhone] = useState(() => sanitizeMobile(user?.phone || ''));
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [hubError, setHubError] = useState('');
+  const [backupPreview, setBackupPreview] = useState(null);
+  const [wipeStep, setWipeStep] = useState(0);
+  const [wipeConfirm, setWipeConfirm] = useState('');
+  const [actualBalance, setActualBalance] = useState('');
+  const [reconcileMode, setReconcileMode] = useState('UPI');
+  const [permission, setPermission] = useState(() => 'Notification' in window ? Notification.permission : 'unavailable');
+  const [notificationMessage, setNotificationMessage] = useState('');
+  const [profileSaved, setProfileSaved] = useState(false);
+  const [emailChangeOpen, setEmailChangeOpen] = useState(false);
+  const [emailChangeStep, setEmailChangeStep] = useState('details');
+  const [newEmail, setNewEmail] = useState('');
+  const [emailOtp, setEmailOtp] = useState('');
+  const [emailChangeMessage, setEmailChangeMessage] = useState('');
+  const [pinValue, setPinValue] = useState('');
+  const [pinConfirm, setPinConfirm] = useState('');
+  const pendingCollect = remoteMode ? Number(remoteStats?.pendingCounts?.collect || 0) : records.filter((record) => record.type === 'collect' && record.status === 'pending').length;
+  const pendingPay = remoteMode ? Number(remoteStats?.pendingCounts?.pay || 0) : records.filter((record) => record.type === 'pay' && record.status === 'pending').length;
+  const deletedVisible = deletedRecords.filter((record) => !record.deletedAt || Date.now() - new Date(record.deletedAt).getTime() <= 30 * 86400000);
+  const reconcileLedger = records.reduce((sum, record) => {
+    let total = 0;
+    if (record.paymentMode === reconcileMode) {
+      if (record.type === 'income') total += Number(record.amount || 0);
+      if (record.type === 'expenditure') total -= Number(record.amount || 0);
+    }
+    for (const settlement of record.settlements || []) {
+      if (settlement.paymentMode !== reconcileMode) continue;
+      total += record.type === 'collect' ? Number(settlement.amount || 0) : record.type === 'pay' ? -Number(settlement.amount || 0) : 0;
+    }
+    return sum + total;
+  }, 0);
+  const reconcileDifference = actualBalance === '' ? null : Number(actualBalance) - reconcileLedger;
+
+  useEffect(() => {
+    setProfileName(user?.name || '');
+    setProfilePhone(sanitizeMobile(user?.phone || ''));
+  }, [user?.id, user?.name, user?.phone]);
+
+  const changeMode = (nextMode) => {
+    setMode(nextMode);
+    setStep('details');
+    setPassword('');
+    setConfirmPassword('');
+    setOtp('');
+    setVerificationToken('');
+    setError('');
+    setNotice('');
+  };
+  const runBusy = async (operation) => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await operation();
+    } catch (operationError) {
+      const rawMessage = operationError?.message || '';
+      const message = operationError instanceof TypeError || /failed to fetch|network error|load failed/i.test(rawMessage)
+        ? 'Network unavailable — please try again.'
+        : /invalid (?:contact|email|credentials).*password/i.test(rawMessage)
+          ? 'Invalid email or password.'
+          : rawMessage || 'The request could not be completed. Please try again.';
+      setError(message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const signIn = (event) => {
+    event.preventDefault();
+    const normalizedEmail = email.trim();
+    if (!normalizedEmail) return setError('Please enter your email address.');
+    if (!isValidEmail(normalizedEmail)) return setError('Please enter a valid email address.');
+    if (!password) return setError('Please enter your password.');
+    if (password.length < 8) return setError('Your password must be at least 8 characters.');
+    runBusy(() => onSignIn({ email: email.trim(), password }));
+  };
+  const requestEmailOtp = async () => {
+    if (!isValidEmail(email)) throw new Error(email.trim() ? 'Please enter a valid email address.' : 'Please enter your email address.');
+    const purpose = mode === 'signup' ? 'register' : 'reset_password';
+    const result = await onSendOtp(email.trim(), purpose);
+    setOtp('');
+    setVerificationToken('');
+    setStep('otp');
+    setNotice(result.message || 'Verification code sent.');
+  };
+  const sendCode = (event) => {
+    event.preventDefault();
+    if (mode === 'signup' && !name.trim()) {
+      setError('Please enter your name.');
+      return;
+    }
+    if (!isValidEmail(email)) {
+      setError(email.trim() ? 'Please enter a valid email address.' : 'Please enter your email address.');
+      return;
+    }
+    if (mode === 'signup' && (password.length < 8 || password.length > 128)) {
+      setError('Your password must be between 8 and 128 characters.');
+      return;
+    }
+    if (mode === 'signup' && password !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    runBusy(requestEmailOtp);
+  };
+  const verifyCode = (event) => {
+    event.preventDefault();
+    if (!/^\d{6}$/.test(otp)) {
+      setError('Enter the 6-digit verification code.');
+      return;
+    }
+    runBusy(async () => {
+      const purpose = mode === 'signup' ? 'register' : 'reset_password';
+      const result = await onVerifyOtp(email.trim(), otp, purpose);
+      setVerificationToken(result.verificationToken);
+      if (mode === 'signup') {
+        await onSignUp({ name: name.trim(), email: email.trim(), password, verificationToken: result.verificationToken });
+      } else {
+        setStep('new-password');
+        setNotice('Email verified. Choose a new password.');
+      }
+    });
+  };
+  const saveNewPassword = (event) => {
+    event.preventDefault();
+    if (password.length < 8 || password.length > 128) {
+      setError('Your password must be between 8 and 128 characters.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+    runBusy(() => onResetPassword({ email: email.trim(), password, verificationToken }));
+  };
+  const runHubAction = async (action) => {
+    setHubError('');
+    try {
+      await action();
+    } catch (actionError) {
+      setHubError(actionError?.message || 'This action could not be completed. Please try again.');
+    }
+  };
+  const saveProfile = async (event) => {
+    event.preventDefault();
+    setProfileBusy(true);
+    setHubError('');
+    try {
+      await onUpdateProfile({ name: profileName, contactPhone: sanitizeMobile(profilePhone) });
+      setProfileSaved(true);
+      window.setTimeout(() => setProfileSaved(false), 2200);
+    } catch (profileError) {
+      setHubError(profileError.message);
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+  const submitEmailChange = async (event) => {
+    event.preventDefault();
+    await runHubAction(async () => {
+      if (emailChangeStep === 'details') {
+        const result = await onSendEmailChangeOtp(newEmail.trim());
+        setEmailChangeStep('otp');
+        setEmailChangeMessage(result.message);
+        return;
+      }
+      if (emailChangeStep === 'otp') {
+        const result = await onVerifyEmailChangeOtp(newEmail.trim(), emailOtp);
+        await onChangeEmail(newEmail.trim(), result.verificationToken);
+        setEmailChangeOpen(false);
+        setEmailChangeStep('details');
+        setEmailOtp('');
+        setNewEmail('');
+        setEmailChangeMessage('');
+      }
+    });
+  };
+  const requestNotifications = async () => {
+    if (!('Notification' in window)) {
+      setPermission('unavailable');
+      setNotificationMessage('This browser does not support notifications.');
+      return;
+    }
+    const nextPermission = Notification.permission === 'default'
+      ? await Notification.requestPermission()
+      : Notification.permission;
+    setPermission(nextPermission);
+    setNotificationMessage(nextPermission === 'granted'
+      ? 'Notifications are enabled.'
+      : 'Allow notifications in your browser settings to receive alerts.');
+  };
+  const testNotification = async () => {
+    if (!('Notification' in window)) {
+      setNotificationMessage('This browser does not support notifications.');
+      return;
+    }
+    const nextPermission = Notification.permission === 'default'
+      ? await Notification.requestPermission()
+      : Notification.permission;
+    setPermission(nextPermission);
+    if (nextPermission !== 'granted') {
+      setNotificationMessage('Notification permission is not enabled.');
+      return;
+    }
+    if (navigator.serviceWorker?.controller) {
+      const registration = await navigator.serviceWorker.ready;
+      await registration.showNotification('PaisaFlow test alert', {
+        body: 'Your device notifications are working.',
+        icon: '/icons/paisaflow.svg',
+        tag: 'paisaflow-test-notification',
+      });
+    } else {
+      new Notification('PaisaFlow test alert', { body: 'Your device notifications are working.' });
+    }
+    setNotificationMessage('Test notification sent.');
+  };
+  const saveLocalPin = async (event) => {
+    event.preventDefault();
+    if (!/^\d{6}$/.test(pinValue) || pinValue !== pinConfirm) {
+      setHubError('Enter the same six-digit numeric PIN twice.');
+      return;
+    }
+    await runHubAction(async () => {
+      await onEnablePinLock(pinValue);
+      setPinValue('');
+      setPinConfirm('');
+    });
+  };
+  const readBackupFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    setHubError('');
+    if (!file) return;
+    try {
+      if (file.size > 10 * 1024 * 1024) throw new Error('Backup files must be smaller than 10 MB.');
+      const parsed = JSON.parse(await file.text());
+      if (parsed?.format !== 'PaisaFlow' || parsed.version !== 1 || !Array.isArray(parsed.records)) {
+        throw new Error('This is not a supported PaisaFlow JSON backup.');
+      }
+      setBackupPreview(parsed);
+    } catch (backupError) {
+      setHubError(backupError.message || 'Could not read the backup file.');
+    }
+  };
+  const submitHandler = mode === 'signin' ? signIn : step === 'details' ? sendCode : step === 'otp' ? verifyCode : saveNewPassword;
+  const updateAuthField = (setter, value) => {
+    setter(value);
+    if (error) setError('');
+  };
+  const authTitle = mode === 'signin' ? 'Welcome back'
+    : mode === 'signup' ? step === 'otp' ? 'Verify your email' : 'Create your account'
+      : step === 'details' ? 'Reset your password' : step === 'otp' ? 'Verify your email' : 'Choose a new password';
+  const authDescription = mode === 'signin' ? 'Your money dashboard is just one sign-in away.'
+    : mode === 'signup' ? step === 'otp' ? `Enter the 6-digit code sent to ${email}.` : 'Start tracking your money with a name, email and password.'
+      : step === 'details' ? 'Enter your email and we’ll send a one-time verification code.'
+        : step === 'otp' ? `Enter the 6-digit code sent to ${email}.` : 'Your email is verified. Choose a new password.';
+  return <>
+    {user ? <>
+      <div className="page-title"><div><span>Your money space</span><h1>Account hub</h1></div></div>
+      <section className="hub-section identity-section">
+        <div className="hub-section-head"><div><span>HOLOGRAPHIC IDENTITY</span><h2>Your profile</h2></div><b className="status-pill">{remoteMode ? 'CLOUD ACCOUNT' : 'LOCAL PROFILE'}</b></div>
+        <div className="identity-card">
+          <div className="identity-avatar"><span>{preferences.avatar || '🌌'}</span><small>PAISAFLOW</small></div>
+          <div className="identity-copy"><h3>{user.name || profileName || 'Money explorer'}</h3><p>{user.email}</p><span>INR (₹) • Indian Format</span></div>
+        </div>
+        <form className="profile-form" onSubmit={saveProfile}>
+          <label>Display name<input value={profileName} maxLength={80} onChange={(event) => setProfileName(event.target.value)} required /></label>
+          <label>Email / handle<input value={user.email || ''} readOnly aria-describedby="email-edit-note" /></label>
+          <small id="email-edit-note">Email changes require a separate verification flow and aren’t enabled yet.</small>
+          <label>Phone<input inputMode="numeric" value={profilePhone} maxLength={10} onChange={(event) => setProfilePhone(sanitizeMobile(event.target.value))} onPaste={(event) => { event.preventDefault(); setProfilePhone(sanitizeMobile(event.clipboardData.getData('text'))); }} placeholder="10-digit mobile number" /></label>
+          <label>Holo badge<SciFiSelect label="Holo badge" value={preferences.avatar || '🌌'} onChange={(value) => onPreferencesChange((current) => ({ ...current, avatar: value }))} options={[
+            { value: '🌌', label: 'Cosmic orbit' }, { value: '💎', label: 'Prism core' }, { value: '🪐', label: 'Planet ring' }, { value: '⚡', label: 'Energy spark' }, { value: '🌠', label: 'Star trail' },
+          ]} /></label>
+          <button className="save-button" type="submit" disabled={profileBusy}>{profileBusy ? 'Saving profile…' : profileSaved ? 'Profile saved ✓' : 'Save profile'}</button>
+        </form>
+        <div className="email-change">
+          {!emailChangeOpen
+            ? <button className="hub-action compact-action" onClick={() => { setEmailChangeOpen(true); setEmailChangeMessage(''); }}>Change sign-in email</button>
+            : <form onSubmit={submitEmailChange}>
+              <label>{emailChangeStep === 'details' ? 'New sign-in email' : 'Email verification code'}
+                {emailChangeStep === 'details'
+                  ? <input type="email" autoComplete="email" value={newEmail} onChange={(event) => setNewEmail(event.target.value)} required />
+                  : <input className="otp-input" inputMode="numeric" autoComplete="one-time-code" value={emailOtp} onChange={(event) => setEmailOtp(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required />}
+              </label>
+              <div><button className="hub-action compact-action" type="submit" disabled={emailChangeStep === 'otp' && emailOtp.length !== 6}>{emailChangeStep === 'details' ? 'Send verification code' : 'Verify & update email'}</button><button type="button" className="hub-action compact-action" onClick={() => { setEmailChangeOpen(false); setEmailChangeStep('details'); }}>Cancel</button></div>
+              {emailChangeMessage && <small role="status">{emailChangeMessage}</small>}
+            </form>}
+        </div>
+      </section>
+      <section className="hub-section">
+        <div className="hub-section-head"><div><span>LEDGER PULSE</span><h2>Quick stats</h2></div></div>
+        <div className="hub-stat-grid">
+          <article><span>Active records</span><b>{remoteMode ? Number(remoteStats?.totalCount ?? records.length) : records.filter((record) => record.status !== 'deleted').length}</b><small>{remoteMode ? 'cloud ledger' : 'browser ledger'}</small></article>
+          <article><span>To collect</span><b>{pendingCollect}</b><small>open balances</small></article>
+          <article><span>To pay</span><b>{pendingPay}</b><small>open balances</small></article>
+          <article><span>Last sync</span><b>{remoteMode ? lastSync ? new Date(lastSync).toLocaleTimeString() : 'Ready' : 'Not synced'}</b><small>{remoteMode ? 'cloud session' : 'browser backup'}</small></article>
+        </div>
+      </section>
+      <section className="hub-section">
+        <div className="hub-section-head"><div><span>PORTABLE LEDGER</span><h2>Export & restore</h2></div></div>
+        <p className="hub-description">Save a full JSON snapshot or export ledger entries by category. Restore a PaisaFlow JSON backup to this device.</p>
+        <div className="hub-actions">
+          <button className="hub-action" onClick={() => runHubAction(onExportCsv)}><Download size={17} />Download full CSV</button>
+          <button className="hub-action" onClick={() => runHubAction(onExportJson)}><Download size={17} />Download full JSON</button>
+          <label className={`hub-action file-action ${remoteMode ? 'disabled' : ''}`}><input type="file" accept="application/json,.json" disabled={remoteMode} onChange={readBackupFile} />Import JSON backup</label>
+        </div>
+        {remoteMode && <p className="hub-hint">Import is local-only. Exporting cloud transactions is available.</p>}
+        {backupPreview && <div className="backup-preview"><b>Backup preview</b><span>{backupPreview.records.length} records · {(backupPreview.reminders || []).length} reminders</span><div><button className="hub-action" onClick={() => setBackupPreview(null)}>Cancel</button><button className="hub-action danger-action" disabled={remoteMode} onClick={() => runHubAction(() => { onImportBackup(backupPreview); setBackupPreview(null); })}>Merge into this device</button></div></div>}
+      </section>
+      <section className="hub-section">
+        <div className="hub-section-head"><div><span>RECOVERY WINDOW</span><h2>Recently deleted</h2></div><button className="hub-action compact-action" disabled={trashLoading} onClick={() => runHubAction(onOpenTrash)}>{trashLoading ? 'Loading…' : 'Refresh trash'}</button></div>
+        <p className="hub-description">Restore deleted records within 30 days, or permanently remove them.</p>
+        {trashError && <p className="form-error" role="alert">{trashError}</p>}
+        {deletedVisible.length ? <div className="trash-list">{deletedVisible.map((record) => <article key={record.id}><div><b>{record.name}</b><span>{MODULES[record.type]?.short} · {rupees(record.amount)} · {record.deletedAt ? new Date(record.deletedAt).toLocaleDateString() : 'Recently deleted'}</span></div><button className="hub-action compact-action" onClick={() => runHubAction(() => onRestoreDeleted(record))}>Restore</button><button className="hub-action compact-action danger-action" onClick={() => onRequestConfirm({ title: 'Permanently delete this record?', message: 'This record will be removed immediately and cannot be restored.', confirmLabel: 'Permanently delete', onConfirm: () => runHubAction(() => onPermanentlyDelete(record)) })}>Delete</button></article>)}</div> : <p className="hub-empty">No recently deleted records are available.</p>}
+      </section>
+      <section className="hub-section">
+        <div className="hub-section-head"><div><span>REALITY CHECK</span><h2>Balance reconciliation</h2></div></div>
+        <p className="hub-description">Compare your actual balance with income, expenditure, and completed settlements in the selected payment mode.</p>
+        <div className="reconcile-controls"><label>Payment mode<SciFiSelect label="Reconciliation payment mode" value={reconcileMode} onChange={setReconcileMode} options={['UPI', 'Cash', 'Cheque']} /></label><label>Actual balance (₹)<input type="number" step="0.01" value={actualBalance} onChange={(event) => setActualBalance(event.target.value)} placeholder="Enter your actual balance" /></label></div>
+        <div className="reconcile-result"><span>Ledger net for loaded records</span><b>{rupees(reconcileLedger)}</b>{reconcileDifference !== null && <small className={Math.abs(reconcileDifference) < 0.01 ? 'balanced' : 'mismatch'}>{Math.abs(reconcileDifference) < 0.01 ? 'Balances match ✓' : `${rupees(reconcileDifference)} ${reconcileDifference > 0 ? 'unrecorded' : 'over-recorded'} difference`}</small>}</div>
+      </section>
+      <section className="hub-section">
+        <div className="hub-section-head"><div><span>DEVICE & MOTION</span><h2>Preferences</h2></div></div>
+        <div className="preference-grid">
+          <label>Default reminder lead<SciFiSelect label="Default reminder lead" value={preferences.reminderLead || 'due-date'} onChange={(value) => onPreferencesChange((current) => ({ ...current, reminderLead: value }))} options={[{ value: 'due-date', label: 'On due date' }, { value: '1-day', label: '1 day before' }]} /></label>
+          <label>Default payment mode<SciFiSelect label="Default payment mode" value={preferences.paymentMode || 'UPI'} onChange={(value) => onPreferencesChange((current) => ({ ...current, paymentMode: value }))} options={['UPI', 'Cash', 'Cheque']} /></label>
+        </div>
+        <div className="preference-row"><span><b>3D Sci-Fi animations</b><small>GPU-friendly motion across the app</small></span><button className={`toggle-pill ${lowPower3D ? 'off' : 'on'}`} aria-pressed={!lowPower3D} onClick={() => onLowPower3DChange((value) => !value)}>{lowPower3D ? 'Off' : 'On'}</button></div>
+        <div className="preference-row"><span><b>Reduced / Battery Saver 3D</b><small>Lower movement and visual load</small></span><button className={`toggle-pill ${reducedMotion3D ? 'on' : 'off'}`} aria-pressed={reducedMotion3D} onClick={() => onReducedMotion3DChange((value) => !value)}>{reducedMotion3D ? 'On' : 'Off'}</button></div>
+        <div className="preference-row"><span><b>Sound & haptics</b><small>{silent ? 'Submission cues muted' : 'Submission cues enabled'}</small></span><button className={`toggle-pill ${silent ? 'off' : 'on'}`} aria-pressed={!silent} onClick={() => onSilentChange(!silent)}>{silent ? 'Muted' : 'On'}</button></div>
+        <div className="preference-row"><span><b>Notifications</b><small>Device permission: {permission}</small></span><button className="hub-action compact-action" onClick={() => runHubAction(requestNotifications)}>Enable</button></div>
+        <button className="hub-action" onClick={() => runHubAction(testNotification)}>Test notification now</button>
+        {notificationMessage && <p className="hub-hint" role="status">{notificationMessage}</p>}
+        <div className="pin-preference">
+          <div className="preference-row"><span><b>Auto-lock PIN</b><small>{pinLockEnabled ? 'Locks after 5 minutes idle' : 'Optional local screen privacy lock'}</small></span><b className={`status-pill ${pinLockEnabled ? 'connected' : ''}`}>{pinLockEnabled ? 'ENABLED' : 'OFF'}</b></div>
+          {pinLockEnabled
+            ? <div className="hub-actions"><button className="hub-action" onClick={onLockNow}>Lock now</button><button className="hub-action danger-action" onClick={() => onRequestConfirm({ title: 'Disable the local PIN lock?', message: 'Anyone with access to this device can open the local tracker without entering your PIN.', confirmLabel: 'Disable PIN', onConfirm: onDisablePinLock })}>Disable PIN</button></div>
+            : <form className="pin-setup" onSubmit={saveLocalPin}><label>Choose a six-digit PIN<input type="password" inputMode="numeric" autoComplete="new-password" value={pinValue} onChange={(event) => setPinValue(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required /></label><label>Confirm PIN<input type="password" inputMode="numeric" autoComplete="new-password" value={pinConfirm} onChange={(event) => setPinConfirm(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required /></label><button className="hub-action" type="submit">Enable five-minute lock</button><small>This is a local screen lock only; it does not encrypt data or replace account security.</small></form>}
+        </div>
+        <p className="hub-hint">System reduced-motion preference is {systemReducedMotion ? 'active' : 'not active'}.</p>
+      </section>
+      <section className="hub-section">
+        <div className="hub-section-head"><div><span>SESSION STATUS</span><h2>{remoteMode ? 'Cloud sync' : 'Browser session'}</h2></div><b className={`status-pill ${remoteMode ? 'connected' : ''}`}>{remoteMode ? 'CONNECTED' : 'NOT CONNECTED'}</b></div>
+        <p className="hub-description">{remoteMode ? `Signed in as ${user.email}. Transaction sync is managed by this workspace's configured API.` : 'Your current ledger is stored in this browser.'}</p>
+        <div className="hub-actions"><button className="hub-action" disabled={remoteLoading} onClick={() => runHubAction(onForceSync)}>{remoteLoading ? 'Syncing…' : 'Force sync / retry'}</button>{remoteMode && <button className="hub-action danger-action" onClick={onSignOut}>Sign out / switch session</button>}</div>
+      </section>
+      {!remoteMode && <section className="hub-section wipe-section">
+        <div className="hub-section-head"><div><span>PROTECTED ACTION</span><h2>Clear local data</h2></div></div>
+        <p className="hub-description">This only clears records and reminders stored in this browser.</p>
+        {wipeStep === 0
+          ? <button className="hub-action danger-action" onClick={() => setWipeStep(1)}>Start two-step clear</button>
+          : <div className="wipe-confirm"><label>Type WIPE to confirm<input value={wipeConfirm} onChange={(event) => setWipeConfirm(event.target.value)} /></label><div><button className="hub-action" onClick={() => { setWipeStep(0); setWipeConfirm(''); }}>Cancel</button><button className="hub-action danger-action" disabled={wipeConfirm !== 'WIPE'} onClick={() => { onClear(); setWipeStep(0); setWipeConfirm(''); }}>Clear device data</button></div></div>}
+      </section>}
+    </> : <section className={`auth-experience auth-${mode}`}>
+      <div className="auth-hero">
+        <button type="button" className="auth-home" onClick={onBackToTracker}>← Back to tracker</button>
+        <div className="auth-kicker"><i /> PAISAFLOW <span>•</span> MONEY IN MOTION</div>
+        <h1>Make money<br /><em>move beautifully.</em></h1>
+        <p>A brighter space for every earning, expense, and rupee you’re managing.</p>
+        <div className="auth-tags"><span>INCOME</span><span>SPENDING</span><span>BALANCES</span></div>
+        <div className="auth-orbit" aria-hidden="true">
+          <div className="orbit-ring ring-one" /><div className="orbit-ring ring-two" />
+          <div className="orbit-globe"><span>₹</span><i>FLOW</i></div>
+          <div className="orbit-chip chip-income"><b>↗</b> Income</div>
+          <div className="orbit-chip chip-spend"><b>✦</b> Spending</div>
+          <div className="orbit-chip chip-balance">YOUR MONEY · YOUR FLOW</div>
+        </div>
+      </div>
+      <div className="auth-panel">
+        {(mode === 'signin' || (mode === 'signup' && step === 'details')) && <div className="auth-tabs" role="tablist" aria-label="Account options">
+          <button type="button" role="tab" aria-selected={mode === 'signin'} className={mode === 'signin' ? 'active' : ''} onClick={() => changeMode('signin')}>Sign in</button>
+          <button type="button" role="tab" aria-selected={mode === 'signup'} className={mode === 'signup' ? 'active' : ''} onClick={() => changeMode('signup')}>Create account</button>
+        </div>}
+        {mode === 'forgot' && <button type="button" className="auth-back" onClick={() => changeMode('signin')}>← Back to sign in</button>}
+        <div className="auth-form-heading"><span>{mode === 'signin' ? 'YOUR PERSONAL MONEY SPACE' : mode === 'signup' ? 'A FRESH START' : 'ACCOUNT RECOVERY'}</span><h2>{authTitle}</h2><p>{authDescription}</p></div>
+        {mode !== 'signin' && <div className={`auth-progress progress-${step}`} aria-hidden="true"><i /><i /><i /></div>}
+        <form className="signin-form auth-form" noValidate onSubmit={submitHandler}>
+        {mode === 'signin' && <>
+          <label>Email<input type="email" value={email} onChange={(event) => updateAuthField(setEmail, event.target.value)} autoComplete="email" required aria-invalid={Boolean(error && (!email.trim() || !isValidEmail(email)))} /></label>
+          <label>Password<input type="password" value={password} onChange={(event) => updateAuthField(setPassword, event.target.value)} autoComplete="current-password" minLength={8} maxLength={128} required aria-invalid={Boolean(error && password.length < 8)} /></label>
+          <button type="button" className="text-button align-right" onClick={() => changeMode('forgot')}>Forgot password?</button>
+          <button className="save-button" type="submit" disabled={busy} aria-busy={busy}>{busy && <LoaderCircle className="inline-spinner" size={17} aria-hidden="true" />}{busy ? 'Signing in…' : 'Sign in'}</button>
+          <p className="switch-auth">New here? <button type="button" className="text-button" onClick={() => changeMode('signup')}>Create an account</button></p>
+        </>}
+        {mode === 'signup' && step === 'details' && <>
+          <label>Name<input value={name} onChange={(event) => updateAuthField(setName, event.target.value)} autoComplete="name" maxLength={80} required /></label>
+          <label>Email<input type="email" value={email} onChange={(event) => updateAuthField(setEmail, event.target.value)} autoComplete="email" required /></label>
+          <label>Password<input type="password" value={password} onChange={(event) => updateAuthField(setPassword, event.target.value)} autoComplete="new-password" minLength={8} maxLength={128} required /></label>
+          <label>Confirm password<input type="password" value={confirmPassword} onChange={(event) => updateAuthField(setConfirmPassword, event.target.value)} autoComplete="new-password" minLength={8} maxLength={128} required /></label>
+          <button className="save-button" type="submit" disabled={busy} aria-busy={busy}>{busy && <LoaderCircle className="inline-spinner" size={17} aria-hidden="true" />}{busy ? 'Sending code…' : 'Send email OTP'}</button>
+          <p className="switch-auth">Already registered? <button type="button" className="text-button" onClick={() => changeMode('signin')}>Sign in</button></p>
+        </>}
+        {mode === 'forgot' && step === 'details' && <>
+          <label>Email<input type="email" value={email} onChange={(event) => updateAuthField(setEmail, event.target.value)} autoComplete="email" required /></label>
+          <button className="save-button" type="submit" disabled={busy} aria-busy={busy}>{busy && <LoaderCircle className="inline-spinner" size={17} aria-hidden="true" />}{busy ? 'Sending code…' : 'Send OTP'}</button>
+        </>}
+        {(mode === 'signup' || mode === 'forgot') && step === 'otp' && <>
+          <label>One-time password<input className="otp-input" inputMode="numeric" autoComplete="one-time-code" value={otp} onChange={(event) => updateAuthField(setOtp, event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required /></label>
+          <button className="save-button" type="submit" disabled={busy} aria-busy={busy}>{busy && <LoaderCircle className="inline-spinner" size={17} aria-hidden="true" />}{busy ? 'Verifying…' : mode === 'signup' ? 'Verify and create account' : 'Verify OTP'}</button>
+          <p className="switch-auth">Didn’t get a code? <button type="button" className="text-button" disabled={busy} onClick={() => runBusy(requestEmailOtp)}>Resend OTP</button></p>
+        </>}
+        {mode === 'forgot' && step === 'new-password' && <>
+          <label>New password<input type="password" value={password} onChange={(event) => updateAuthField(setPassword, event.target.value)} autoComplete="new-password" minLength={8} maxLength={128} required /></label>
+          <label>Confirm new password<input type="password" value={confirmPassword} onChange={(event) => updateAuthField(setConfirmPassword, event.target.value)} autoComplete="new-password" minLength={8} maxLength={128} required /></label>
+          <button className="save-button" type="submit" disabled={busy} aria-busy={busy}>{busy && <LoaderCircle className="inline-spinner" size={17} aria-hidden="true" />}{busy ? 'Saving password…' : 'Save new password'}</button>
+        </>}
+        {error && <p className="form-error" role="alert">{error}</p>}
+        {apiError && <p className="form-error" role="alert">{apiError}</p>}
+        {notice && <p className="form-success" role="status">{notice}</p>}
+        <p className="local-note">Your sign-in is handled by the configured backend. Never share OTP codes or passwords.</p>
+        </form>
+      </div>
+    </section>}
+    {user && hubError && <p className="form-error hub-global-error" role="alert">{hubError}</p>}
+  </>;
+}
+
+function ConfirmationModal({ confirmation, onCancel, onConfirm }) {
+  const titleId = useId();
+  const messageId = useId();
+  return <motion.div
+    className="confirmation-backdrop"
+    initial={{ opacity: 0 }}
+    animate={{ opacity: 1 }}
+    exit={{ opacity: 0 }}
+    onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}
+  >
+    <motion.section
+      className="confirmation-modal"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={messageId}
+      initial={{ opacity: 0, scale: 0.94, y: 12 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      exit={{ opacity: 0, scale: 0.96, y: 8 }}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <span className="confirmation-icon"><AlertTriangle size={21} /></span>
+      <h2 id={titleId}>{confirmation.title}</h2>
+      <p id={messageId}>{confirmation.message}</p>
+      <div className="confirmation-actions">
+        <button type="button" className="confirmation-cancel" autoFocus onClick={onCancel}>Cancel</button>
+        <button type="button" className="confirmation-accept" onClick={onConfirm}>{confirmation.confirmLabel || 'Confirm'}</button>
+      </div>
+    </motion.section>
+  </motion.div>;
+}
+
+function CsvModal({ records, onClose, showTypeSelection = false }) {
+  const titleId = useId();
+  const [types, setTypes] = useState([]);
+  const toggle = (type) => setTypes((current) => current.includes(type) ? current.filter((item) => item !== type) : [...current, type]);
+  const exportRecords = showTypeSelection ? records.filter((item) => types.includes(item.type)) : records;
+  const safe = (value) => {
+    let text = String(value ?? '');
+    if (/^\s*[=+\-@]/.test(text)) text = `'${text}`;
+    return `"${text.replaceAll('"', '""')}"`;
+  };
+  const download = () => {
+    if (!exportRecords.length) return;
+    const headers = ['Primary Date','Serial No.','Type','Name','Mobile Number','Amount','Payment Mode','Category/From','Due Date','Status','Note'];
+    const rows = exportRecords.map((item, index) => [item.date, index + 1, item.type, item.name, item.phone, item.amount, item.paymentMode, item.category, item.dueDate, item.status, item.note]);
+    const csv = '\uFEFF' + [headers, ...rows].map((row) => row.map(safe).join(',')).join('\r\n');
+    const link = document.createElement('a');
+    const objectUrl = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    link.href = objectUrl;
+    link.download = `money-tracker-${today()}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    onClose();
+  };
+  return <motion.div className="sheet-backdrop" role="presentation" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}><motion.div className="csv-sheet" role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(event) => event.stopPropagation()} initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }}>
+    <div className="sheet-grip" /><div className="sheet-head"><div><span>Export records</span><h2 id={titleId}>Download CSV</h2></div><button type="button" aria-label="Close CSV export" onClick={onClose}><X /></button></div>
+    <p className="csv-prompt-copy">{showTypeSelection
+      ? 'Select transaction categories for this export.'
+      : records.length
+        ? `Download ${records.length} current record${records.length === 1 ? '' : 's'} as a CSV file?`
+        : 'No records match the current filters.'}</p>
+    {showTypeSelection && <div className="csv-options">{Object.entries(MODULES).map(([type, meta]) => <label key={type} style={{ '--module': meta.color }}><input type="checkbox" checked={types.includes(type)} onChange={() => toggle(type)} /><span>{meta.label}</span></label>)}</div>}
+    {showTypeSelection
+      ? <button type="button" className="save-button" disabled={!exportRecords.length} onClick={download}><Download size={18} /> Generate CSV</button>
+      : <div className="csv-prompt-actions">
+        <button type="button" className="csv-cancel" onClick={onClose}>Cancel</button>
+        <button type="button" className="save-button" disabled={!records.length} onClick={download}><Download size={18} /> Download</button>
+      </div>}
+  </motion.div></motion.div>;
+}
+
+export default App;
