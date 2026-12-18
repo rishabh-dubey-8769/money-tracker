@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import PaginationFooter from './PaginationFooter';
 import { DEFAULT_PAGE_SIZE, deduplicateItems, usePaginatedList } from './pagination';
 import {
-  AlertTriangle, Bell, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Download, Flame, History, Home, MoreVertical, Plus,
+  AlertTriangle, Archive, Bell, BarChart3, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Download, Eye, EyeOff, Flame, History, Home, Lock, MoreVertical, Plus, Scale, Settings2, Shield, Unlock, UserRound,
   Search, X, Pencil, Check, Trash2, ContactRound, TrendingDown, TrendingUp,
   HandCoins, Send, LoaderCircle, RotateCcw, RefreshCw,
 } from 'lucide-react';
@@ -16,6 +16,24 @@ const MODULES = {
   pay: { label: 'To Pay', short: 'To Pay', color: '#B84DFF', category: 'Loan' },
 };
 const CelebrationOverlay = lazy(() => import('./CelebrationOverlay.jsx'));
+const PAGE_PATHS = {
+  home: '/',
+  search: '/search',
+  reminder: '/reminder',
+  history: '/history',
+  account: '/account',
+  person: '/person',
+  trash: '/bin',
+};
+const pageFromPath = (pathname) => ({
+  '/account': 'account',
+  '/profile': 'account',
+  '/search': 'home',
+  '/reminder': 'reminder',
+  '/history': 'history',
+  '/person': 'person',
+  '/bin': 'trash',
+}[pathname] || 'home');
 const ACTION_ICONS = {
   income: TrendingUp,
   expenditure: Flame,
@@ -40,6 +58,51 @@ const REMINDERS_KEY = 'money-tracker.reminders.v1';
 const TRASH_KEY = 'money-tracker.trash.v1';
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PREFERENCES_KEY = 'money-tracker.preferences.v1';
+const AUTH_USER_CACHE_KEY = 'money-tracker.auth-user.v1';
+const SOUND_PREFERENCES_KEY = 'money-tracker.sound-preferences.v1';
+const HAPTICS_KEY = 'money-tracker.haptics.v1';
+
+const readSoundPreferences = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SOUND_PREFERENCES_KEY) || '{}');
+    return {
+      income: saved.income !== false,
+      expenditure: saved.expenditure !== false,
+      delete: saved.delete !== false,
+    };
+  } catch {
+    return { income: true, expenditure: true, delete: true };
+  }
+};
+const readCachedAuthenticatedUser = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AUTH_USER_CACHE_KEY) || 'null');
+    return saved && typeof saved.email === 'string' && typeof saved.name === 'string' ? saved : null;
+  } catch {
+    return null;
+  }
+};
+const cacheAuthenticatedUser = (user) => {
+  try {
+    localStorage.setItem(AUTH_USER_CACHE_KEY, JSON.stringify({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      phone: user.phone || user.contactPhone || '',
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+};
+const clearCachedAuthenticatedUser = () => {
+  try {
+    localStorage.removeItem(AUTH_USER_CACHE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const rupees = (value) => {
   const amount = Number(value || 0);
@@ -105,6 +168,23 @@ const parseLocalDate = (value) => {
   const [year, month, day] = value.split('-').map(Number);
   return year && month && day ? new Date(year, month - 1, day) : null;
 };
+const totalsForType = (items, type) => items
+  .filter((record) => record.type === type)
+  .reduce((sum, record) => sum + Number(type === 'collect' || type === 'pay'
+    ? (record.remainingAmount ?? (record.status === 'settled' ? 0 : record.amount))
+    : record.amount || 0), 0);
+const normalizeAccountType = (type) => String(type || '').toLowerCase().replace(/^to_/, '');
+const accountRecordAmount = (record, type) => {
+  const amount = type === 'collect' || type === 'pay'
+    ? record.remainingAmount ?? (record.status === 'settled' ? 0 : record.amount)
+    : record.amount;
+  const value = Number(amount ?? 0);
+  return Number.isFinite(value) ? value : 0;
+};
+const accountTypeTotal = (items, type) => items.reduce((total, record) => {
+  if (!record || record.status === 'deleted' || record.deletedAt) return total;
+  return normalizeAccountType(record.type) === type ? total + accountRecordAmount(record, type) : total;
+}, 0);
 const formatDateLabel = (value) => {
   const date = parseLocalDate(value);
   return date ? date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Choose date';
@@ -150,7 +230,7 @@ function usePopupPosition(open, anchorRef, preferredWidth, estimatedHeight) {
   return position;
 }
 
-function SciFiSelect({ label, value, options, onChange, tone, displayPrefix = '', emptyLabel }) {
+function SciFiSelect({ label, value, options, onChange, tone, displayPrefix = '', emptyLabel, disabled = false }) {
   const id = useId();
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
@@ -210,6 +290,7 @@ function SciFiSelect({ label, value, options, onChange, tone, displayPrefix = ''
       aria-haspopup="listbox"
       aria-controls={id}
       aria-expanded={open}
+      disabled={disabled}
       onClick={() => {
         if (open) setOpen(false);
         else {
@@ -615,19 +696,22 @@ const playHtmlSubmissionSound = async (type) => {
 };
 const playSoundCue = async (type) => {
   if (!Object.prototype.hasOwnProperty.call(SOUND_URLS, type)) return;
+  try {
+    if (localStorage.getItem(HAPTICS_KEY) === 'true' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(type === 'income' ? [18, 24, 18] : type === 'delete' ? [12, 18, 12] : [32]);
+    }
+  } catch {
+    // Haptics are optional and should never interrupt a successful transaction action.
+  }
   let context;
   try {
     if (localStorage.getItem('money-tracker.silent') === 'true') return;
+    if (JSON.parse(localStorage.getItem(SOUND_PREFERENCES_KEY) || '{}')[type] === false) return;
   } catch (error) {
     console.warn('Could not read the sound preference.', error);
     return;
   }
   try {
-    try {
-      if (navigator.vibrate) navigator.vibrate(type === 'expenditure' ? [18, 35, 18] : 24);
-    } catch (error) {
-      console.warn('Could not play the transaction haptic.', error);
-    }
     try {
       context = getSubmissionAudioContext();
       if (context?.state === 'suspended') await context.resume();
@@ -724,6 +808,21 @@ function readPreferences() {
     return {};
   }
 }
+const profileSettingsKey = (user) => {
+  const identity = user?.id || user?._id || user?.email || 'local';
+  return `money-tracker.profile.v1.${encodeURIComponent(identity)}`;
+};
+const readProfileSettings = (user, fallbackAvatar = '🌌') => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(profileSettingsKey(user)) || '{}');
+    return {
+      bio: typeof saved.bio === 'string' ? saved.bio : '',
+      avatar: typeof saved.avatar === 'string' ? saved.avatar : fallbackAvatar,
+    };
+  } catch {
+    return { bio: '', avatar: fallbackAvatar };
+  }
+};
 
 function App() {
   const systemReducedMotion = useReducedMotion();
@@ -738,7 +837,7 @@ function App() {
   const [appLocked, setAppLocked] = useState(false);
   const [unlockPin, setUnlockPin] = useState('');
   const [unlockError, setUnlockError] = useState('');
-  const [page, setPage] = useState('home');
+  const [page, setPage] = useState(() => pageFromPath(window.location.pathname));
   const [navigationVersion, setNavigationVersion] = useState(0);
   const [activeModule, setActiveModule] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -765,8 +864,11 @@ function App() {
   const fabWrapRef = useRef(null);
   const mainScrollRef = useRef(null);
   const [silent, setSilent] = useState(() => localStorage.getItem('money-tracker.silent') === 'true');
-  const [authUser, setAuthUser] = useState(null);
-  const [remoteMode, setRemoteMode] = useState(false);
+  const [soundPreferences, setSoundPreferences] = useState(readSoundPreferences);
+  const [hapticsEnabled, setHapticsEnabled] = useState(() => localStorage.getItem(HAPTICS_KEY) === 'true');
+  const [authUser, setAuthUser] = useState(readCachedAuthenticatedUser);
+  const [remoteMode, setRemoteMode] = useState(() => Boolean(readCachedAuthenticatedUser()));
+  const [isAuthHydrating, setIsAuthHydrating] = useState(() => !(import.meta.env.DEV && !import.meta.env.VITE_API_BASE_URL));
   const [remoteCursor, setRemoteCursor] = useState(null);
   const [remoteHasMore, setRemoteHasMore] = useState(false);
   const [remoteLoading, setRemoteLoading] = useState(false);
@@ -805,13 +907,38 @@ function App() {
     setNavigationVersion((version) => version + 1);
     scrollNavigationToTop();
   };
+  const updateLocation = (nextPage, replace = false) => {
+    const nextPath = PAGE_PATHS[nextPage] || '/';
+    if (window.location.pathname === nextPath) return;
+    window.history[replace ? 'replaceState' : 'pushState']({ page: nextPage }, '', nextPath);
+  };
+  useEffect(() => {
+    if (window.location.pathname === '/profile') updateLocation('account', true);
+    const onPopState = () => {
+      const currentPath = window.location.pathname;
+      const nextPage = pageFromPath(currentPath);
+      if (currentPath === '/profile') updateLocation('account', true);
+      setPage(nextPage);
+      setSearchOpen(currentPath === '/search');
+      setFabOpen(false);
+      requestNavigationScrollReset();
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   useEffect(() => {
     scrollNavigationToTop();
   }, [page, navigationVersion]);
   const confirmPendingAction = async () => {
     const action = confirmation?.onConfirm;
     setConfirmation(null);
-    if (action) await action();
+    if (action) {
+      try {
+        await action();
+      } catch (error) {
+        setApiError(error?.message || 'The requested action could not be completed.');
+      }
+    }
   };
 
   useEffect(() => {
@@ -886,6 +1013,9 @@ function App() {
     localStorage.setItem(PREFERENCES_KEY, JSON.stringify(preferences));
   }, [preferences]);
   useEffect(() => {
+    localStorage.setItem(SOUND_PREFERENCES_KEY, JSON.stringify(soundPreferences));
+  }, [soundPreferences]);
+  useEffect(() => {
     localStorage.setItem('money-tracker.low-power-3d', String(lowPower3D));
   }, [lowPower3D]);
   useEffect(() => {
@@ -906,21 +1036,62 @@ function App() {
     };
   }, [pinLockEnabled, appLocked]);
   useEffect(() => {
-    if (import.meta.env.DEV && !import.meta.env.VITE_API_BASE_URL) return undefined;
     let active = true;
-    fetch(`${API_BASE}/api/auth/me`, { credentials: 'include' })
-      .then(async (response) => response.ok ? response.json() : null)
-      .then((body) => {
-        if (active && body?.success && body.user) {
-          setAuthUser(body.user);
-          setRemoteMode(true);
+    if (import.meta.env.DEV && !import.meta.env.VITE_API_BASE_URL) {
+      setIsAuthHydrating(false);
+      return () => { active = false; };
+    }
+
+    setIsAuthHydrating(true);
+    const restoreSession = async () => {
+      let restoreError = null;
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            const response = await fetch(`${API_BASE}/api/auth/me`, { credentials: 'include' });
+            if (response.status === 401) {
+              if (attempt === 0) {
+                await new Promise((resolve) => window.setTimeout(resolve, 300));
+                continue;
+              }
+              if (active) {
+                const hadCachedUser = Boolean(readCachedAuthenticatedUser());
+                clearCachedAuthenticatedUser();
+                setAuthUser(null);
+                setRemoteMode(false);
+                if (hadCachedUser) setApiError('Your account session has expired. Please sign in again.');
+              }
+              return;
+            }
+            const body = await response.json();
+            if (!response.ok || !body?.success || !body.user) {
+              throw new Error(body?.message || 'Could not restore your account session.');
+            }
+            if (active) {
+              setAuthUser(body.user);
+              setRemoteMode(true);
+              if (!cacheAuthenticatedUser(body.user)) setApiError('Your session is active, but this browser could not save the profile cache.');
+            }
+            return;
+          } catch (error) {
+            restoreError = error;
+            if (attempt === 0) await new Promise((resolve) => window.setTimeout(resolve, 300));
+          }
         }
-      })
-      .catch(() => {});
+        if (active && restoreError) {
+          setApiError(restoreError instanceof TypeError
+            ? 'Network unavailable — your saved account view is being kept.'
+            : restoreError?.message || 'Could not verify your account session.');
+        }
+      } finally {
+        if (active) setIsAuthHydrating(false);
+      }
+    };
+    void restoreSession();
     return () => { active = false; };
   }, []);
   useEffect(() => {
-    if (!remoteMode) return undefined;
+    if (!remoteMode || isAuthHydrating) return undefined;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       setRemoteLoading(true);
@@ -949,9 +1120,9 @@ function App() {
       }
     }, search.trim() ? 220 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [remoteMode, activeModule, range, search, amountSort, sortBy, selectedPerson, statusFilter, paymentModeFilter]);
+  }, [remoteMode, isAuthHydrating, activeModule, range, search, amountSort, sortBy, selectedPerson, statusFilter, paymentModeFilter]);
   useEffect(() => {
-    if (!remoteMode) return undefined;
+    if (!remoteMode || isAuthHydrating) return undefined;
     let active = true;
     fetch(`${API_BASE}/api/transactions/trash?limit=1`, { credentials: 'include' })
       .then(async (response) => {
@@ -966,7 +1137,7 @@ function App() {
         if (active) setTrashError(error.message);
       });
     return () => { active = false; };
-  }, [remoteMode]);
+  }, [remoteMode, isAuthHydrating]);
   useEffect(() => {
     const checkDueReminders = () => {
       if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -1207,6 +1378,7 @@ function App() {
   };
   const showHome = () => {
     requestNavigationScrollReset();
+    updateLocation('home');
     resetFilters();
     setPage('home');
     setSearchOpen(false);
@@ -1218,6 +1390,7 @@ function App() {
       showHome();
       return;
     }
+    updateLocation(next);
     setPage(next);
     setFabOpen(false);
     setSearchOpen(false);
@@ -1232,12 +1405,14 @@ function App() {
   };
   const showSearch = () => {
     requestNavigationScrollReset();
+    updateLocation('search');
     setPage('home');
     setSearchOpen(true);
     setFabOpen(false);
   };
   const openPerson = (record) => {
     requestNavigationScrollReset();
+    updateLocation('person');
     setSelectedPerson({ phone: normalizePhone(record.phone), name: record.name });
     setActiveModule('');
     setRange({ from: '', to: '' });
@@ -1463,6 +1638,7 @@ function App() {
   };
   const showTrash = () => {
     requestNavigationScrollReset();
+    updateLocation('trash');
     setPage('trash');
     setSearchOpen(false);
     setSearch('');
@@ -1517,6 +1693,7 @@ function App() {
     const body = await response.json();
     if (!response.ok || !body.success) throw new Error(body.message || 'Could not update your profile.');
     setAuthUser(body.user);
+    if (!cacheAuthenticatedUser(body.user)) setApiError('Profile updated, but this browser could not save the profile cache.');
     flashToast('Profile updated');
   };
   const openFullCsvExport = async () => {
@@ -1608,7 +1785,11 @@ function App() {
   const startAuthenticatedSession = (body) => {
     setAuthUser(body.user);
     setRemoteMode(true);
-    setApiError('');
+    setIsAuthHydrating(false);
+    setApiError(cacheAuthenticatedUser(body.user) ? '' : 'Signed in, but this browser could not save the profile cache.');
+    setPage('account');
+    updateLocation('account');
+    requestNavigationScrollReset();
   };
   const signIn = async ({ email, password }) => {
     const body = await postAuth('login', { email, password });
@@ -1621,6 +1802,7 @@ function App() {
   const changeEmail = async (email, verificationToken) => {
     const body = await postAuth('change-email', { email, verificationToken });
     setAuthUser(body.user);
+    if (!cacheAuthenticatedUser(body.user)) setApiError('Email updated, but this browser could not save the profile cache.');
     flashToast('Sign-in email updated');
   };
   const signUp = async (details) => {
@@ -1632,20 +1814,27 @@ function App() {
     startAuthenticatedSession(body);
   };
   const signOut = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
-      if (!response.ok) throw new Error('Could not end the cloud session. Please try again.');
-    } catch (error) {
-      setApiError(error instanceof TypeError ? 'Network unavailable — please try again.' : error?.message || 'Could not end the session.');
-    } finally {
-      setAuthUser(null);
-      setRemoteMode(false);
-      setRemoteSummary(null);
-      setRemoteStats(null);
-      setRecords(readRecords());
-      setApiError('');
+    const response = await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok && response.status !== 401) {
+      throw new Error(body.message || 'Could not end the cloud session. Please try again.');
     }
+    const cacheCleared = clearCachedAuthenticatedUser();
+    setAuthUser(null);
+    setRemoteMode(false);
+    setIsAuthHydrating(false);
+    setRemoteSummary(null);
+    setRemoteStats(null);
+    setRecords(readRecords());
+    setApiError(cacheCleared ? '' : 'Signed out, but this browser could not clear the local profile cache.');
+    flashToast('Signed out successfully');
   };
+  const requestSignOut = () => setConfirmation({
+    title: 'Sign out of this account?',
+    message: 'Your account data remains saved. This device will return to the sign-in screen.',
+    confirmLabel: 'Sign out',
+    onConfirm: signOut,
+  });
 
   const totalsCards = (
     <div className="kpi-grid">
@@ -1720,7 +1909,9 @@ function App() {
       <div className={`ambient-backdrop ${motionIsReduced ? 'ambient-reduced' : ''}`} data-tone={ambientTone} aria-hidden="true" />
       {appLocked && <div className="pin-lock-overlay"><form onSubmit={unlockApp}><div className="identity-avatar"><span>🔐</span><small>LOCKED</small></div><span className="auth-kicker">PAISAFLOW PRIVACY LOCK</span><h1>Welcome back</h1><p>Enter your local PIN to continue.</p><input type="password" inputMode="numeric" autoComplete="current-password" value={unlockPin} onChange={(event) => setUnlockPin(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required aria-label="Local PIN" />{unlockError && <p className="form-error" role="alert">{unlockError}</p>}<button className="save-button" type="submit" disabled={unlockPin.length !== 6}>Unlock PaisaFlow</button></form></div>}
       <header className={`top-status ${page === 'home' ? 'home-status' : ''}`}>
-        {page !== 'home' && remoteMode && <div><span className="status-dot" /> Cloud Sync <b>• {authUser?.name || 'Connected'}</b></div>}
+        {page === 'account' && authUser && remoteMode
+          ? <div className="account-top-status"><span><i className="status-dot" />Account <b>• {authUser.name || 'Signed in'}</b></span></div>
+          : page !== 'home' && page !== 'account' && remoteMode && <div><span className="status-dot" /> Cloud Sync <b>• {authUser?.name || 'Connected'}</b></div>}
         <span>{new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</span>
       </header>
 
@@ -1801,7 +1992,9 @@ function App() {
 
           {page === 'account' && (
             <motion.section key="account" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
-              <AccountPage user={authUser} apiError={apiError} records={records} reminders={reminders} deletedRecords={deletedRecords} remoteStats={remoteStats} remoteMode={remoteMode} remoteLoading={remoteLoading} lastSync={lastSync} preferences={preferences} onPreferencesChange={setPreferences} lowPower3D={lowPower3D} onLowPower3DChange={setLowPower3D} reducedMotion3D={reducedMotion3D} onReducedMotion3DChange={setReducedMotion3D} pinLockEnabled={pinLockEnabled} onEnablePinLock={enablePinLock} onDisablePinLock={disablePinLock} onRequestConfirm={setConfirmation} onLockNow={() => setAppLocked(true)} onBackToTracker={() => navigate('home')} onSignIn={signIn} onSignUp={signUp} onSendOtp={sendOtp} onVerifyOtp={verifyOtp} onResetPassword={resetPassword} onSignOut={signOut} onUpdateProfile={updateProfile} onSendEmailChangeOtp={sendEmailChangeOtp} onVerifyEmailChangeOtp={verifyEmailChangeOtp} onChangeEmail={changeEmail} onForceSync={forceSync} onExportCsv={openFullCsvExport} onExportJson={exportJsonBackup} onImportBackup={importLocalBackup} onOpenTrash={openTrash} onLoadMoreTrash={loadMoreTrashPage} trashCursor={trashCursor} trashHasMore={trashHasMore} trashTotalCount={trashTotalCount} trashLoading={trashLoading} trashError={trashError} onRestoreDeleted={restoreDeleted} onPermanentlyDelete={permanentlyDelete} onClear={clearLocalData} silent={silent} onSilentChange={(value) => { setSilent(value); localStorage.setItem('money-tracker.silent', String(value)); }} />
+              {isAuthHydrating && !authUser
+                ? <div className="account-auth-loading" role="status"><LoaderCircle className="inline-spinner" size={22} />Restoring your account session…</div>
+                : <AccountPage user={authUser} apiError={apiError} records={records} reminders={reminders} deletedRecords={deletedRecords} remoteStats={remoteStats} remoteSummary={remoteSummary} remoteMode={remoteMode} remoteLoading={remoteLoading} isAuthHydrating={isAuthHydrating} lastSync={lastSync} preferences={preferences} onPreferencesChange={setPreferences} onLoadAccountRecords={() => remoteMode ? fetchAllRemoteRecords() : Promise.resolve(records)} lowPower3D={lowPower3D} onLowPower3DChange={setLowPower3D} reducedMotion3D={reducedMotion3D} onReducedMotion3DChange={setReducedMotion3D} systemReducedMotion={Boolean(systemReducedMotion)} pinLockEnabled={pinLockEnabled} onEnablePinLock={enablePinLock} onDisablePinLock={disablePinLock} onRequestConfirm={setConfirmation} onRequestSignOut={requestSignOut} onLockNow={() => setAppLocked(true)} onBackToTracker={() => navigate('home')} onSignIn={signIn} onSignUp={signUp} onSendOtp={sendOtp} onVerifyOtp={verifyOtp} onResetPassword={resetPassword} onUpdateProfile={updateProfile} onSendEmailChangeOtp={sendEmailChangeOtp} onVerifyEmailChangeOtp={verifyEmailChangeOtp} onChangeEmail={changeEmail} onForceSync={forceSync} onExportCsv={openFullCsvExport} onExportJson={exportJsonBackup} onImportBackup={importLocalBackup} onOpenTrash={openTrash} onLoadMoreTrash={loadMoreTrashPage} trashCursor={trashCursor} trashHasMore={trashHasMore} trashTotalCount={trashTotalCount} trashLoading={trashLoading} trashError={trashError} onRestoreDeleted={restoreDeleted} onPermanentlyDelete={permanentlyDelete} onClear={clearLocalData} silent={silent} onSilentChange={(value) => { setSilent(value); localStorage.setItem('money-tracker.silent', String(value)); }} soundPreferences={soundPreferences} onSoundPreferencesChange={setSoundPreferences} hapticsEnabled={hapticsEnabled} onHapticsChange={(value) => { setHapticsEnabled(value); localStorage.setItem(HAPTICS_KEY, String(value)); }} />}
             </motion.section>
           )}
         </AnimatePresence>
@@ -2430,19 +2623,24 @@ function AccountPage({
   reminders,
   deletedRecords,
   remoteStats,
+  remoteSummary,
   remoteMode,
   remoteLoading,
+  isAuthHydrating,
   lastSync,
   preferences,
   onPreferencesChange,
+  onLoadAccountRecords,
   lowPower3D,
   onLowPower3DChange,
   reducedMotion3D,
   onReducedMotion3DChange,
+  systemReducedMotion,
   pinLockEnabled,
   onEnablePinLock,
   onDisablePinLock,
   onRequestConfirm,
+  onRequestSignOut,
   onLockNow,
   onBackToTracker,
   onSignIn,
@@ -2450,7 +2648,6 @@ function AccountPage({
   onSendOtp,
   onVerifyOtp,
   onResetPassword,
-  onSignOut,
   onUpdateProfile,
   onSendEmailChangeOtp,
   onVerifyEmailChangeOtp,
@@ -2470,6 +2667,10 @@ function AccountPage({
   onPermanentlyDelete,
   silent,
   onSilentChange,
+  soundPreferences,
+  onSoundPreferencesChange,
+  hapticsEnabled,
+  onHapticsChange,
   onClear,
 }) {
   const [mode, setMode] = useState('signin');
@@ -2485,7 +2686,13 @@ function AccountPage({
   const [notice, setNotice] = useState('');
   const [profileName, setProfileName] = useState(user?.name || '');
   const [profilePhone, setProfilePhone] = useState(() => sanitizeMobile(user?.phone || ''));
+  const [profileBio, setProfileBio] = useState(() => readProfileSettings(user, preferences.avatar || '🌌').bio);
+  const [profileAvatar, setProfileAvatar] = useState(() => readProfileSettings(user, preferences.avatar || '🌌').avatar);
+  const [profileEditing, setProfileEditing] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
+  const [balanceRevealed, setBalanceRevealed] = useState(false);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [accountLedgerRecords, setAccountLedgerRecords] = useState(null);
   const [hubError, setHubError] = useState('');
   const [backupPreview, setBackupPreview] = useState(null);
   const [wipeStep, setWipeStep] = useState(0);
@@ -2502,8 +2709,43 @@ function AccountPage({
   const [emailChangeMessage, setEmailChangeMessage] = useState('');
   const [pinValue, setPinValue] = useState('');
   const [pinConfirm, setPinConfirm] = useState('');
+  const [activeHubSection, setActiveHubSection] = useState('profile');
+  const [showAllHubSections, setShowAllHubSections] = useState(false);
+  const accountMotionReduced = Boolean(systemReducedMotion || lowPower3D || reducedMotion3D);
+  const showHubSection = (section) => showAllHubSections || activeHubSection === section;
   const pendingCollect = remoteMode ? Number(remoteStats?.pendingCounts?.collect || 0) : records.filter((record) => record.type === 'collect' && record.status === 'pending').length;
   const pendingPay = remoteMode ? Number(remoteStats?.pendingCounts?.pay || 0) : records.filter((record) => record.type === 'pay' && record.status === 'pending').length;
+  const activeRecords = deduplicateItems(records.filter((record) => record.status !== 'deleted' && !record.deletedAt));
+  const incomeTotal = remoteMode && Number.isFinite(Number(remoteSummary?.income))
+    ? Number(remoteSummary.income)
+    : accountTypeTotal(activeRecords, 'income');
+  const expenditureTotal = remoteMode && Number.isFinite(Number(remoteSummary?.expenditure))
+    ? Number(remoteSummary.expenditure)
+    : accountTypeTotal(activeRecords, 'expenditure');
+  const totalToCollect = remoteMode && Number.isFinite(Number(remoteSummary?.collect))
+    ? Number(remoteSummary.collect)
+    : accountTypeTotal(activeRecords, 'collect');
+  const totalToPay = remoteMode && Number.isFinite(Number(remoteSummary?.pay))
+    ? Number(remoteSummary.pay)
+    : accountTypeTotal(activeRecords, 'pay');
+  const netBalance = incomeTotal + totalToPay - totalToCollect - expenditureTotal;
+  const ledgerForModes = accountLedgerRecords || (!remoteMode ? records : []);
+  const modeBalances = useMemo(() => {
+    const balances = { UPI: 0, Cash: 0, Cheque: 0 };
+    const modeKey = (value) => Object.keys(balances).find((key) => key.toLowerCase() === String(value || '').toLowerCase());
+    for (const record of ledgerForModes) {
+      if (record.status === 'deleted' || record.deletedAt) continue;
+      const type = normalizeAccountType(record.type);
+      const paymentMode = modeKey(record.paymentMode || record.payment_mode);
+      if (!paymentMode) continue;
+      const amount = accountRecordAmount(record, type);
+      if (type === 'income') balances[paymentMode] += amount;
+      if (type === 'expenditure') balances[paymentMode] -= amount;
+      if (type === 'collect') balances[paymentMode] -= amount;
+      if (type === 'pay') balances[paymentMode] += amount;
+    }
+    return balances;
+  }, [ledgerForModes]);
   const deletedVisible = useMemo(
     () => deletedRecords.filter((record) => getTrashExpiry(record) > Date.now()),
     [deletedRecords]
@@ -2532,7 +2774,29 @@ function AccountPage({
   useEffect(() => {
     setProfileName(user?.name || '');
     setProfilePhone(sanitizeMobile(user?.phone || ''));
-  }, [user?.id, user?.name, user?.phone]);
+    const savedProfile = readProfileSettings(user, preferences.avatar || '🌌');
+    setProfileBio(savedProfile.bio);
+    setProfileAvatar(savedProfile.avatar);
+    setProfileEditing(false);
+  }, [user?.id, user?._id, user?.email, user?.name, user?.phone]);
+  useEffect(() => {
+    if (user) {
+      setMode('signin');
+      setStep('details');
+      setPassword('');
+      setConfirmPassword('');
+      setOtp('');
+      setVerificationToken('');
+      setError('');
+      setNotice('');
+      setBalanceRevealed(false);
+      setAccountLedgerRecords(null);
+    }
+  }, [Boolean(user)]);
+  useEffect(() => {
+    setBalanceRevealed(false);
+    setAccountLedgerRecords(null);
+  }, [records, remoteSummary, remoteMode, lastSync]);
 
   const changeMode = (nextMode) => {
     setMode(nextMode);
@@ -2641,16 +2905,55 @@ function AccountPage({
   };
   const saveProfile = async (event) => {
     event.preventDefault();
+    if (profilePhone && profilePhone.length !== 10) {
+      setHubError('Enter a complete 10-digit phone number, or leave it blank.');
+      return;
+    }
     setProfileBusy(true);
     setHubError('');
     try {
       await onUpdateProfile({ name: profileName, contactPhone: sanitizeMobile(profilePhone) });
+      try {
+        localStorage.setItem(profileSettingsKey(user), JSON.stringify({ bio: profileBio.trim(), avatar: profileAvatar }));
+      } catch {
+        throw new Error('Name and phone were saved, but this browser could not save the bio and avatar.');
+      }
+      setProfileEditing(false);
       setProfileSaved(true);
       window.setTimeout(() => setProfileSaved(false), 2200);
     } catch (profileError) {
       setHubError(profileError.message);
     } finally {
       setProfileBusy(false);
+    }
+  };
+  const cancelProfileEdit = () => {
+    setProfileName(user?.name || '');
+    setProfilePhone(sanitizeMobile(user?.phone || ''));
+    const savedProfile = readProfileSettings(user, preferences.avatar || '🌌');
+    setProfileBio(savedProfile.bio);
+    setProfileAvatar(savedProfile.avatar);
+    setProfileEditing(false);
+    setHubError('');
+  };
+  const toggleBalanceVisibility = async () => {
+    if (balanceRevealed) {
+      setBalanceRevealed(false);
+      return;
+    }
+    setBalanceRevealed(true);
+    if (accountLedgerRecords) return;
+    setBalanceLoading(true);
+    setHubError('');
+    try {
+      const allRecords = await onLoadAccountRecords();
+      if (!Array.isArray(allRecords)) throw new Error('Could not load the complete account ledger.');
+      setAccountLedgerRecords(deduplicateItems(allRecords));
+    } catch (loadError) {
+      setBalanceRevealed(false);
+      setHubError(loadError?.message || 'Could not load the complete account ledger.');
+    } finally {
+      setBalanceLoading(false);
     }
   };
   const submitEmailChange = async (event) => {
@@ -2753,23 +3056,65 @@ function AccountPage({
       : step === 'details' ? 'Enter your email and we’ll send a one-time verification code.'
         : step === 'otp' ? `Enter the 6-digit code sent to ${email}.` : 'Your email is verified. Choose a new password.';
   return <>
-    {user ? <>
+    {user ? <div className={`account-hub-shell ${accountMotionReduced ? 'account-motion-reduced' : ''}`}>
       <div className="page-title"><div><span>Your money space</span><h1>Account hub</h1></div></div>
-      <section className="hub-section identity-section">
+      <section className="account-balance-panel">
+        <div className="account-net-card">
+          <div className="account-net-heading"><div><span>LIVE LEDGER</span><h2>Net balance</h2></div><motion.button type="button" className={`vault-toggle ${balanceRevealed ? 'revealed' : ''}`} aria-label={balanceRevealed ? 'Hide net balance and payment breakdown' : 'Reveal net balance and payment breakdown'} aria-pressed={balanceRevealed} onClick={toggleBalanceVisibility} whileTap={accountMotionReduced ? undefined : { scale: 0.96, rotateX: 8 }}><span className="vault-toggle-icon"><AnimatePresence mode="wait" initial={false}><motion.span key={balanceRevealed ? 'unlocked' : 'locked'} initial={accountMotionReduced ? false : { rotateY: -90, scale: 0.5, opacity: 0 }} animate={{ rotateY: 0, scale: 1, opacity: 1 }} exit={accountMotionReduced ? undefined : { rotateY: 90, scale: 0.5, opacity: 0 }} transition={accountMotionReduced ? { duration: 0 } : { type: 'spring', stiffness: 280, damping: 18 }}>{balanceRevealed ? <Unlock size={19} /> : <Lock size={19} />}</motion.span></AnimatePresence></span><span className="vault-toggle-copy"><b>{balanceRevealed ? 'Hide' : 'Reveal'}</b><small>{balanceRevealed ? 'Vault open' : 'Vault sealed'}</small></span><span className="vault-toggle-eye">{balanceRevealed ? <Eye size={14} /> : <EyeOff size={14} />}</span></motion.button></div>
+          <div className="vault-balance-stage">
+            <div className="vault-orbit-layer" aria-hidden="true"><i className="vault-orbit orbit-a" /><i className="vault-orbit orbit-b" /><span className="vault-coin coin-a">₹</span><span className="vault-coin coin-b">₹</span><span className="vault-coin coin-c">✦</span></div>
+            <motion.strong key={balanceRevealed ? `balance-${netBalance}` : 'balance-hidden'} initial={balanceRevealed && !accountMotionReduced ? { opacity: 0, rotateX: -45, y: 7, filter: 'blur(8px)' } : false} animate={{ opacity: 1, rotateX: 0, y: 0, filter: 'blur(0px)' }} transition={accountMotionReduced ? { duration: 0 } : { type: 'spring', stiffness: 170, damping: 20 }}>{balanceRevealed ? rupees(netBalance) : '₹ ••••••'}</motion.strong>
+          </div>
+          <small>Income minus expenditure · open balances stay separate</small>
+          {balanceRevealed && <div className="payment-mode-ledger">
+            <div className="payment-mode-heading"><b>Payment-mode net</b>{balanceLoading && <LoaderCircle size={16} className="inline-spinner" aria-label="Loading complete ledger" />}</div>
+            {balanceLoading && !accountLedgerRecords
+              ? <p>Loading complete ledger…</p>
+              : accountLedgerRecords || !remoteMode
+                ? <div className="payment-mode-values">{Object.entries(modeBalances).map(([modeName, amount]) => <span key={modeName}><small>{modeName}</small><b>{rupees(amount)}</b></span>)}</div>
+                : <p>Payment-mode details are unavailable until the complete ledger loads.</p>}
+          </div>}
+        </div>
+        <div className="account-module-balances">
+          {[
+            ['income', 'Total Income', incomeTotal],
+            ['expenditure', 'Total Expenditure', expenditureTotal],
+            ['collect', 'To Collect', totalToCollect],
+            ['pay', 'To Pay', totalToPay],
+          ].map(([type, label, amount]) => <article key={type} className={`balance-mini balance-${type}`}><span>{label}</span><b>{rupees(amount)}</b></article>)}
+        </div>
+      </section>
+      <nav className="account-section-launcher" aria-label="Account sections">
+        <div className="account-launcher-heading"><div><span>COMMAND DECK</span><b>Jump to a section</b></div><div className="account-view-toggle" role="group" aria-label="Section display"><button type="button" aria-pressed={showAllHubSections} onClick={() => setShowAllHubSections(true)}>All Sections</button><button type="button" aria-pressed={!showAllHubSections} onClick={() => setShowAllHubSections(false)}>Compact View</button></div></div>
+        <div className="account-launcher-grid">
+          {[
+            ['profile', 'Profile', UserRound],
+            ['stats', 'Quick Stats', BarChart3],
+            ['export', 'Export & Restore', Archive],
+            ['deleted', 'Recently Deleted', Trash2],
+            ['reconciliation', 'Reconciliation', Scale],
+            ['preferences', 'Preferences', Settings2],
+            ['session', 'Session', Shield],
+          ].map(([section, label, SectionIcon]) => <button type="button" key={section} className={`account-launcher-card ${activeHubSection === section && !showAllHubSections ? 'active' : ''}`} aria-pressed={activeHubSection === section && !showAllHubSections} onClick={() => { setActiveHubSection(section); setShowAllHubSections(false); }}><span><SectionIcon size={16} /></span><b>{label}</b></button>)}
+        </div>
+      </nav>
+      {showHubSection('profile') && <section className="hub-section identity-section">
         <div className="hub-section-head"><div><span>HOLOGRAPHIC IDENTITY</span><h2>Your profile</h2></div><b className="status-pill">{remoteMode ? 'CLOUD ACCOUNT' : 'LOCAL PROFILE'}</b></div>
         <div className="identity-card">
-          <div className="identity-avatar"><span>{preferences.avatar || '🌌'}</span><small>PAISAFLOW</small></div>
-          <div className="identity-copy"><h3>{user.name || profileName || 'Money explorer'}</h3><p>{user.email}</p><span>INR (₹) • Indian Format</span></div>
+          <div className="identity-avatar"><span>{profileAvatar}</span><small>PAISAFLOW</small></div>
+          <div className="identity-copy"><h3>{user.name || profileName || 'Money explorer'}</h3><p>{user.email}</p><span>{profileBio || 'Money tracker'} · INR (₹)</span></div>
         </div>
+        {!profileEditing && <div className="hub-actions profile-edit-actions"><button type="button" className="hub-action" onClick={() => setProfileEditing(true)}><Pencil size={16} />Edit profile</button></div>}
         <form className="profile-form" onSubmit={saveProfile}>
-          <label>Display name<input value={profileName} maxLength={80} onChange={(event) => setProfileName(event.target.value)} required /></label>
+          <label>Display name<input value={profileName} maxLength={80} disabled={!profileEditing} onChange={(event) => setProfileName(event.target.value)} required /></label>
           <label>Email / handle<input value={user.email || ''} readOnly aria-describedby="email-edit-note" /></label>
-          <small id="email-edit-note">Email changes require a separate verification flow and aren’t enabled yet.</small>
-          <label>Phone<input inputMode="numeric" value={profilePhone} maxLength={10} onChange={(event) => setProfilePhone(sanitizeMobile(event.target.value))} onPaste={(event) => { event.preventDefault(); setProfilePhone(sanitizeMobile(event.clipboardData.getData('text'))); }} placeholder="10-digit mobile number" /></label>
-          <label>Holo badge<SciFiSelect label="Holo badge" value={preferences.avatar || '🌌'} onChange={(value) => onPreferencesChange((current) => ({ ...current, avatar: value }))} options={[
+          <small id="email-edit-note">Changing your sign-in email requires the separate OTP verification flow below.</small>
+          <label>Phone<input inputMode="numeric" value={profilePhone} maxLength={10} disabled={!profileEditing} onChange={(event) => setProfilePhone(sanitizeMobile(event.target.value))} onPaste={(event) => { event.preventDefault(); setProfilePhone(sanitizeMobile(event.clipboardData.getData('text'))); }} placeholder="10-digit mobile number" /></label>
+          <label>Bio / role tag<input value={profileBio} maxLength={80} disabled={!profileEditing} onChange={(event) => setProfileBio(event.target.value)} placeholder="e.g. Personal finance" /></label>
+          <label>Holo badge<SciFiSelect label="Holo badge" disabled={!profileEditing} value={profileAvatar} onChange={setProfileAvatar} options={[
             { value: '🌌', label: 'Cosmic orbit' }, { value: '💎', label: 'Prism core' }, { value: '🪐', label: 'Planet ring' }, { value: '⚡', label: 'Energy spark' }, { value: '🌠', label: 'Star trail' },
           ]} /></label>
-          <button className="save-button" type="submit" disabled={profileBusy}>{profileBusy ? 'Saving profile…' : profileSaved ? 'Profile saved ✓' : 'Save profile'}</button>
+          {profileEditing && <div className="hub-actions"><button className="save-button" type="submit" disabled={profileBusy}>{profileBusy ? 'Saving profile…' : profileSaved ? 'Profile saved ✓' : 'Save profile'}</button><button type="button" className="hub-action" disabled={profileBusy} onClick={cancelProfileEdit}>Cancel</button></div>}
         </form>
         <div className="email-change">
           {!emailChangeOpen
@@ -2784,8 +3129,8 @@ function AccountPage({
               {emailChangeMessage && <small role="status">{emailChangeMessage}</small>}
             </form>}
         </div>
-      </section>
-      <section className="hub-section">
+      </section>}
+      {showHubSection('stats') && <section className="hub-section">
         <div className="hub-section-head"><div><span>LEDGER PULSE</span><h2>Quick stats</h2></div></div>
         <div className="hub-stat-grid">
           <article><span>Active records</span><b>{remoteMode ? Number(remoteStats?.totalCount ?? records.length) : records.filter((record) => record.status !== 'deleted' && !record.deletedAt).length}</b><small>{remoteMode ? 'cloud ledger' : 'browser ledger'}</small></article>
@@ -2793,8 +3138,8 @@ function AccountPage({
           <article><span>To pay</span><b>{pendingPay}</b><small>open balances</small></article>
           <article><span>Last sync</span><b>{remoteMode ? lastSync ? new Date(lastSync).toLocaleTimeString() : 'Ready' : 'Not synced'}</b><small>{remoteMode ? 'cloud session' : 'browser backup'}</small></article>
         </div>
-      </section>
-      <section className="hub-section">
+      </section>}
+      {showHubSection('export') && <section className="hub-section">
         <div className="hub-section-head"><div><span>PORTABLE LEDGER</span><h2>Export & restore</h2></div></div>
         <p className="hub-description">Save a full JSON snapshot or export ledger entries by category. Restore a PaisaFlow JSON backup to this device.</p>
         <div className="hub-actions">
@@ -2804,8 +3149,8 @@ function AccountPage({
         </div>
         {remoteMode && <p className="hub-hint">Import is local-only. Exporting cloud transactions is available.</p>}
         {backupPreview && <div className="backup-preview"><b>Backup preview</b><span>{backupPreview.records.length} records · {(backupPreview.reminders || []).length} reminders</span><div><button className="hub-action" onClick={() => setBackupPreview(null)}>Cancel</button><button className="hub-action danger-action" disabled={remoteMode} onClick={() => runHubAction(() => { onImportBackup(backupPreview); setBackupPreview(null); })}>Merge into this device</button></div></div>}
-      </section>
-      <section className="hub-section">
+      </section>}
+      {showHubSection('deleted') && <section className="hub-section">
         <div className="hub-section-head"><div><span>RECOVERY WINDOW</span><h2>Recently deleted</h2></div><button className="hub-action compact-action" disabled={trashLoading} onClick={() => { deletedPagination.reset(); return runHubAction(onOpenTrash); }}>{trashLoading ? 'Loading…' : 'Refresh trash'}</button></div>
         <p className="hub-description">Restore deleted records within 30 days, or permanently remove them.</p>
         {trashError && <p className="form-error" role="alert">{trashError}</p>}
@@ -2820,14 +3165,14 @@ function AccountPage({
             pageSize={PAGE_SIZE}
           />
         </> : <p className="hub-empty">No recently deleted records are available.</p>}
-      </section>
-      <section className="hub-section">
+      </section>}
+      {showHubSection('reconciliation') && <section className="hub-section">
         <div className="hub-section-head"><div><span>REALITY CHECK</span><h2>Balance reconciliation</h2></div></div>
         <p className="hub-description">Compare your actual balance with income, expenditure, and completed settlements in the selected payment mode.</p>
         <div className="reconcile-controls"><label>Payment mode<SciFiSelect label="Reconciliation payment mode" value={reconcileMode} onChange={setReconcileMode} options={['UPI', 'Cash', 'Cheque']} /></label><label>Actual balance (₹)<input type="number" step="0.01" value={actualBalance} onChange={(event) => setActualBalance(event.target.value)} placeholder="Enter your actual balance" /></label></div>
         <div className="reconcile-result"><span>Ledger net for loaded records</span><b>{rupees(reconcileLedger)}</b>{reconcileDifference !== null && <small className={Math.abs(reconcileDifference) < 0.01 ? 'balanced' : 'mismatch'}>{Math.abs(reconcileDifference) < 0.01 ? 'Balances match ✓' : `${rupees(reconcileDifference)} ${reconcileDifference > 0 ? 'unrecorded' : 'over-recorded'} difference`}</small>}</div>
-      </section>
-      <section className="hub-section">
+      </section>}
+      {showHubSection('preferences') && <section className="hub-section">
         <div className="hub-section-head"><div><span>DEVICE & MOTION</span><h2>Preferences</h2></div></div>
         <div className="preference-grid">
           <label>Default reminder lead<SciFiSelect label="Default reminder lead" value={preferences.reminderLead || 'due-date'} onChange={(value) => onPreferencesChange((current) => ({ ...current, reminderLead: value }))} options={[{ value: 'due-date', label: 'On due date' }, { value: '1-day', label: '1 day before' }]} /></label>
@@ -2835,7 +3180,13 @@ function AccountPage({
         </div>
         <div className="preference-row"><span><b>3D Sci-Fi animations</b><small>GPU-friendly motion across the app</small></span><button className={`toggle-pill ${lowPower3D ? 'off' : 'on'}`} aria-pressed={!lowPower3D} onClick={() => onLowPower3DChange((value) => !value)}>{lowPower3D ? 'Off' : 'On'}</button></div>
         <div className="preference-row"><span><b>Reduced / Battery Saver 3D</b><small>Lower movement and visual load</small></span><button className={`toggle-pill ${reducedMotion3D ? 'on' : 'off'}`} aria-pressed={reducedMotion3D} onClick={() => onReducedMotion3DChange((value) => !value)}>{reducedMotion3D ? 'On' : 'Off'}</button></div>
-        <div className="preference-row"><span><b>Sound & haptics</b><small>{silent ? 'Submission cues muted' : 'Submission cues enabled'}</small></span><button className={`toggle-pill ${silent ? 'off' : 'on'}`} aria-pressed={!silent} onClick={() => onSilentChange(!silent)}>{silent ? 'Muted' : 'On'}</button></div>
+        <div className="preference-row"><span><b>Sound & haptics</b><small>{silent ? 'All audio cues muted' : 'Audio cues enabled'}</small></span><button className={`toggle-pill ${silent ? 'off' : 'on'}`} aria-label={silent ? 'Enable all sounds' : 'Mute all sounds'} aria-pressed={!silent} onClick={() => onSilentChange(!silent)}>{silent ? 'Muted' : 'On'}</button></div>
+        {[
+          ['income', 'Earnings sound'],
+          ['expenditure', 'Expenditure sound'],
+          ['delete', 'Delete sound'],
+        ].map(([soundType, label]) => <div className="preference-row" key={soundType}><span><b>{label}</b><small>{soundPreferences[soundType] && !silent ? 'Enabled' : 'Muted'}</small></span><button className={`toggle-pill ${soundPreferences[soundType] && !silent ? 'on' : 'off'}`} aria-label={`${soundPreferences[soundType] ? 'Disable' : 'Enable'} ${label.toLowerCase()}`} aria-pressed={soundPreferences[soundType]} disabled={silent} onClick={() => onSoundPreferencesChange((current) => ({ ...current, [soundType]: !current[soundType] }))}>{soundPreferences[soundType] ? 'On' : 'Off'}</button></div>)}
+        <div className="preference-row"><span><b>Haptic feedback</b><small>{hapticsEnabled ? 'Short device vibration after successful actions' : 'Disabled or unsupported on this device'}</small></span><button className={`toggle-pill ${hapticsEnabled ? 'on' : 'off'}`} aria-label={hapticsEnabled ? 'Disable haptic feedback' : 'Enable haptic feedback'} aria-pressed={hapticsEnabled} onClick={() => onHapticsChange(!hapticsEnabled)}>{hapticsEnabled ? 'On' : 'Off'}</button></div>
         <div className="preference-row"><span><b>Notifications</b><small>Device permission: {permission}</small></span><button className="hub-action compact-action" onClick={() => runHubAction(requestNotifications)}>Enable</button></div>
         <button className="hub-action" onClick={() => runHubAction(testNotification)}>Test notification now</button>
         {notificationMessage && <p className="hub-hint" role="status">{notificationMessage}</p>}
@@ -2846,20 +3197,20 @@ function AccountPage({
             : <form className="pin-setup" onSubmit={saveLocalPin}><label>Choose a six-digit PIN<input type="password" inputMode="numeric" autoComplete="new-password" value={pinValue} onChange={(event) => setPinValue(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required /></label><label>Confirm PIN<input type="password" inputMode="numeric" autoComplete="new-password" value={pinConfirm} onChange={(event) => setPinConfirm(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required /></label><button className="hub-action" type="submit">Enable five-minute lock</button><small>This is a local screen lock only; it does not encrypt data or replace account security.</small></form>}
         </div>
         <p className="hub-hint">System reduced-motion preference is {systemReducedMotion ? 'active' : 'not active'}.</p>
-      </section>
-      <section className="hub-section">
-        <div className="hub-section-head"><div><span>SESSION STATUS</span><h2>{remoteMode ? 'Cloud sync' : 'Browser session'}</h2></div><b className={`status-pill ${remoteMode ? 'connected' : ''}`}>{remoteMode ? 'CONNECTED' : 'NOT CONNECTED'}</b></div>
-        <p className="hub-description">{remoteMode ? `Signed in as ${user.email}. Transaction sync is managed by this workspace's configured API.` : 'Your current ledger is stored in this browser.'}</p>
-        <div className="hub-actions"><button className="hub-action" disabled={remoteLoading} onClick={() => runHubAction(onForceSync)}>{remoteLoading ? 'Syncing…' : 'Force sync / retry'}</button>{remoteMode && <button className="hub-action danger-action" onClick={onSignOut}>Sign out / switch session</button>}</div>
-      </section>
-      {!remoteMode && <section className="hub-section wipe-section">
+      </section>}
+      {showHubSection('session') && <section className="hub-section">
+        <div className="hub-section-head session-section-head"><div><span>SESSION STATUS</span><h2>Account session</h2></div>{user && remoteMode && <button type="button" className="top-signout-button" onClick={onRequestSignOut} disabled={isAuthHydrating}>Sign out</button>}<b className={`status-pill ${remoteMode ? 'connected' : ''}`}>{isAuthHydrating ? 'RESTORING' : remoteMode ? 'ACTIVE' : 'LOCAL'}</b></div>
+        <p className="hub-description">{remoteMode ? `Signed in as ${user.email}. Your account session is active.` : 'Your current ledger is stored in this browser.'}</p>
+        <div className="hub-actions"><button className="hub-action" disabled={remoteLoading || isAuthHydrating} onClick={() => runHubAction(onForceSync)}>{remoteLoading ? 'Refreshing…' : 'Refresh account data'}</button></div>
+      </section>}
+      {!remoteMode && showHubSection('session') && <section className="hub-section wipe-section">
         <div className="hub-section-head"><div><span>PROTECTED ACTION</span><h2>Clear local data</h2></div></div>
         <p className="hub-description">This only clears records and reminders stored in this browser.</p>
         {wipeStep === 0
           ? <button className="hub-action danger-action" onClick={() => setWipeStep(1)}>Start two-step clear</button>
           : <div className="wipe-confirm"><label>Type WIPE to confirm<input value={wipeConfirm} onChange={(event) => setWipeConfirm(event.target.value)} /></label><div><button className="hub-action" onClick={() => { setWipeStep(0); setWipeConfirm(''); }}>Cancel</button><button className="hub-action danger-action" disabled={wipeConfirm !== 'WIPE'} onClick={() => { onClear(); setWipeStep(0); setWipeConfirm(''); }}>Clear device data</button></div></div>}
       </section>}
-    </> : <section className={`auth-experience auth-${mode}`}>
+    </div> : <section className={`auth-experience auth-${mode}`}>
       <div className="auth-hero">
         <button type="button" className="auth-home" onClick={onBackToTracker}>← Back to tracker</button>
         <div className="auth-kicker"><i /> PAISAFLOW <span>•</span> MONEY IN MOTION</div>
