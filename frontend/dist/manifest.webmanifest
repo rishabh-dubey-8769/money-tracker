@@ -1,0 +1,23 @@
+{
+  "id": "/",
+  "name": "PaisaFlow - Personal Money Tracker",
+  "short_name": "PaisaFlow",
+  "description": "Track personal earnings, expenditure, money to collect, and money to pay.",
+  "lang": "en",
+  "start_url": "/#home",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#050814",
+  "theme_color": "#050814",
+  "categories": ["finance", "utilities"],
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "/icons/paisaflow.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

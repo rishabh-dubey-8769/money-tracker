@@ -1,5 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, animate as animateValue, motion, useMotionValue, useReducedMotion, useTransform } from 'framer-motion';
 import { createPortal } from 'react-dom';
 import PaginationFooter from './PaginationFooter';
 import { DEFAULT_PAGE_SIZE, deduplicateItems, usePaginatedList } from './pagination';
@@ -15,6 +15,7 @@ const MODULES = {
   collect: { label: 'To Collect', short: 'To Collect', color: '#F59E0B', category: 'Loan' },
   pay: { label: 'To Pay', short: 'To Pay', color: '#B84DFF', category: 'Loan' },
 };
+const CelebrationOverlay = lazy(() => import('./CelebrationOverlay.jsx'));
 const ACTION_ICONS = {
   income: TrendingUp,
   expenditure: Flame,
@@ -27,9 +28,10 @@ const CARD_ICONS = {
   collect: HandCoins,
   pay: Send,
 };
-const SUBMISSION_SOUND_URLS = {
+const SOUND_URLS = {
   income: '/sounds/earning.mp3',
   expenditure: '/sounds/expenditure.mp3',
+  delete: '/sounds/delete.mp3',
 };
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 const PAGE_SIZE = DEFAULT_PAGE_SIZE;
@@ -46,6 +48,23 @@ const rupees = (value) => {
     maximumFractionDigits: 2,
   })}`;
 };
+
+function AnimatedCurrency({ value, reducedMotion }) {
+  const amount = Number(value || 0);
+  const count = useMotionValue(amount);
+  const display = useTransform(count, (current) => rupees(current));
+
+  useEffect(() => {
+    if (reducedMotion) {
+      count.set(amount);
+      return undefined;
+    }
+    const animation = animateValue(count, amount, { duration: 0.45, ease: 'easeOut' });
+    return () => animation.stop();
+  }, [amount, count, reducedMotion]);
+
+  return <motion.strong>{display}</motion.strong>;
+}
 const today = () => {
   const date = new Date();
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -104,10 +123,13 @@ function usePopupPosition(open, anchorRef, preferredWidth, estimatedHeight) {
       const bounds = anchor.getBoundingClientRect();
       const width = Math.min(preferredWidth, window.innerWidth - 24);
       const height = Math.min(estimatedHeight, window.innerHeight - 24);
-      const below = window.innerHeight - bounds.bottom - 12;
+      const dockTop = document.querySelector('.bottom-nav')?.getBoundingClientRect().top ?? window.innerHeight;
+      const fabTop = document.querySelector('.fab-wrap')?.getBoundingClientRect().top ?? window.innerHeight;
+      const safeBottom = Math.min(window.innerHeight - 12, dockTop, fabTop) - 8;
+      const below = safeBottom - bounds.bottom;
       const above = bounds.top - 12;
       const top = below >= height || below >= above
-        ? Math.min(bounds.bottom + 8, window.innerHeight - height - 12)
+        ? Math.min(bounds.bottom + 8, safeBottom - height)
         : Math.max(12, bounds.top - height - 8);
       setPosition({
         position: 'fixed',
@@ -396,7 +418,7 @@ const getSubmissionAudioElement = (type) => {
     audio.preload = 'auto';
     audio.volume = 1;
     audio.addEventListener('error', () => console.warn(`Could not load the ${type} sound file.`), { once: true });
-    audio.src = SUBMISSION_SOUND_URLS[type];
+    audio.src = SOUND_URLS[type];
     audio.load();
     submissionAudioElements.set(type, audio);
   }
@@ -407,7 +429,7 @@ const loadSubmissionSound = (type, context) => {
   if (cachedBuffer) return Promise.resolve(cachedBuffer);
   const pendingLoad = submissionAudioLoads.get(type);
   if (pendingLoad) return pendingLoad;
-  const load = fetch(SUBMISSION_SOUND_URLS[type])
+  const load = fetch(SOUND_URLS[type])
     .then((response) => {
       if (!response.ok) throw new Error(`Sound file returned HTTP ${response.status}`);
       return response.arrayBuffer();
@@ -470,10 +492,24 @@ const playSynthesizedSubmissionCue = (context, type) => {
     noise.stop(now + 0.13);
     oscillator.start(now);
     oscillator.stop(now + 0.18);
+    return;
+  }
+  if (type === 'delete') {
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = 'triangle';
+    oscillator.frequency.setValueAtTime(660, now);
+    oscillator.frequency.exponentialRampToValueAtTime(390, now + 0.16);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.12, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start(now);
+    oscillator.stop(now + 0.2);
   }
 };
 const unlockSubmissionAudio = () => {
-  Object.keys(SUBMISSION_SOUND_URLS).forEach((type) => {
+  Object.keys(SOUND_URLS).forEach((type) => {
     try {
       const audio = getSubmissionAudioElement(type);
       audio.muted = true;
@@ -505,7 +541,7 @@ const unlockSubmissionAudio = () => {
     if (context.state === 'suspended') {
       context.resume().catch((error) => console.warn('Could not unlock transaction audio.', error));
     }
-    Object.keys(SUBMISSION_SOUND_URLS).forEach((type) => { void loadSubmissionSound(type, context); });
+    Object.keys(SOUND_URLS).forEach((type) => { void loadSubmissionSound(type, context); });
   } catch (error) {
     console.warn('Could not initialize transaction audio.', error);
   }
@@ -577,13 +613,13 @@ const playHtmlSubmissionSound = async (type) => {
     submissionAudioStopTimers.set(type, timer);
   }
 };
-const playSubmissionCue = async (type) => {
-  if (type !== 'income' && type !== 'expenditure') return;
+const playSoundCue = async (type) => {
+  if (!Object.prototype.hasOwnProperty.call(SOUND_URLS, type)) return;
   let context;
   try {
     if (localStorage.getItem('money-tracker.silent') === 'true') return;
   } catch (error) {
-    console.warn('Could not read the transaction sound preference.', error);
+    console.warn('Could not read the sound preference.', error);
     return;
   }
   try {
@@ -619,16 +655,21 @@ const playSubmissionCue = async (type) => {
     }
     console.warn(`Transaction sound is blocked because audio is unavailable or suspended (${type}).`);
   } catch (error) {
-    console.warn('Could not play the transaction sound.', error);
+    console.warn('Could not play the sound.', error);
     if (context?.state === 'running') {
       try {
         playSynthesizedSubmissionCue(context, type);
       } catch (fallbackError) {
-        console.warn('Could not play the synthesized transaction sound.', fallbackError);
+        console.warn('Could not play the synthesized sound.', fallbackError);
       }
     }
   }
 };
+const playSubmissionCue = (type) => {
+  if (type !== 'income' && type !== 'expenditure') return;
+  return playSoundCue(type);
+};
+const playDeleteSound = () => playSoundCue('delete');
 const seedTransactions = () => [];
 
 function readRecords() {
@@ -740,6 +781,7 @@ function App() {
   const [csvExportRecords, setCsvExportRecords] = useState([]);
   const [reducedMotion3D, setReducedMotion3D] = useState(() => localStorage.getItem('money-tracker.reduced-3d') === 'true');
   const motionIsReduced = Boolean(systemReducedMotion || lowPower3D || reducedMotion3D);
+  const ambientTone = activeModule || 'default';
   const overlayOpen = Boolean(appLocked || formType || settlementRecord || csvOpen || accountCsvOpen || confirmation);
   const dockShouldYield = overlayOpen;
   const amountSort = sortBy === 'amount-low' ? 'asc' : sortBy === 'amount-high' ? 'desc' : '';
@@ -773,7 +815,7 @@ function App() {
   };
 
   useEffect(() => {
-    Object.keys(SUBMISSION_SOUND_URLS).forEach((type) => {
+    Object.keys(SOUND_URLS).forEach((type) => {
       try {
         getSubmissionAudioElement(type);
       } catch (error) {
@@ -1064,8 +1106,10 @@ function App() {
     }
     setRecords((current) => [savedRecord, ...current]);
     if (record.type === 'income' || record.type === 'expenditure') playSubmissionCue(record.type);
-    setEffect({ id: makeId(), type: record.type });
-    window.setTimeout(() => setEffect(null), 1150);
+    const threeCelebration = !motionIsReduced && ['income', 'expenditure'].includes(record.type);
+    const effectId = makeId();
+    setEffect({ id: effectId, type: record.type });
+    if (!threeCelebration) window.setTimeout(() => setEffect(null), 1150);
     setFormType('');
     flashToast(`${MODULES[record.type].short} added`, 2400, record.type);
   };
@@ -1142,6 +1186,7 @@ function App() {
       setToast('');
       setToastModule('');
     }, 5000);
+    void playDeleteSound();
   };
   const undoLastDelete = () => {
     if (!lastDeleted) return;
@@ -1460,6 +1505,7 @@ function App() {
     setDeletedRecords((current) => current.filter((item) => item.id !== record.id));
     setTrashTotalCount((count) => Math.max(0, count - 1));
     flashToast('Record permanently deleted');
+    void playDeleteSound();
   };
   const updateProfile = async (details) => {
     const response = await fetch(`${API_BASE}/api/auth/profile`, {
@@ -1509,6 +1555,7 @@ function App() {
     flashToast('Backup merged into this device');
   };
   const clearLocalData = () => {
+    const hadTrackerData = records.length > 0 || reminders.length > 0 || deletedRecords.length > 0;
     setRecords([]);
     setReminders([]);
     setDeletedRecords([]);
@@ -1519,6 +1566,7 @@ function App() {
     localStorage.removeItem(REMINDERS_KEY);
     localStorage.removeItem(TRASH_KEY);
     flashToast('This device’s tracker data cleared');
+    if (hadTrackerData) void playDeleteSound();
   };
   const enablePinLock = async (pin) => {
     if (!crypto.subtle) throw new Error('Secure local PIN storage is unavailable in this browser.');
@@ -1612,7 +1660,7 @@ function App() {
             onClick={() => setActiveModule((current) => current === type ? '' : type)}
           >
             <span className="kpi-top"><span>{meta.label}</span>{activeModule !== type && <b><IconFor type={type} /></b>}</span>
-            <strong>{rupees(totals[type])}</strong>
+            <AnimatedCurrency value={totals[type]} reducedMotion={motionIsReduced} />
           </motion.button>
           {activeModule === type && <button className="kpi-clear" type="button" aria-label={`Clear ${meta.short} filter`} onClick={() => setActiveModule('')}><X size={15} /></button>}
         </div>
@@ -1669,7 +1717,7 @@ function App() {
     <div className={`money-app ${page === 'account' ? 'account-page-active' : ''} ${page === 'account' && !authUser ? 'auth-page-active' : ''} ${motionIsReduced ? 'motion-reduced' : ''}`} onPointerMove={handleAmbientPointer} onClick={(event) => {
       if (fabOpen && !event.target.closest('.fab-wrap') && !event.target.closest('.transaction-sheet')) setFabOpen(false);
     }}>
-      <div className="space-glow glow-a" /><div className="space-glow glow-b" /><div className="space-glow glow-c" />
+      <div className={`ambient-backdrop ${motionIsReduced ? 'ambient-reduced' : ''}`} data-tone={ambientTone} aria-hidden="true" />
       {appLocked && <div className="pin-lock-overlay"><form onSubmit={unlockApp}><div className="identity-avatar"><span>🔐</span><small>LOCKED</small></div><span className="auth-kicker">PAISAFLOW PRIVACY LOCK</span><h1>Welcome back</h1><p>Enter your local PIN to continue.</p><input type="password" inputMode="numeric" autoComplete="current-password" value={unlockPin} onChange={(event) => setUnlockPin(event.target.value.replace(/\D/g, '').slice(0, 6))} minLength={6} maxLength={6} required aria-label="Local PIN" />{unlockError && <p className="form-error" role="alert">{unlockError}</p>}<button className="save-button" type="submit" disabled={unlockPin.length !== 6}>Unlock PaisaFlow</button></form></div>}
       <header className={`top-status ${page === 'home' ? 'home-status' : ''}`}>
         {page !== 'home' && remoteMode && <div><span className="status-dot" /> Cloud Sync <b>• {authUser?.name || 'Connected'}</b></div>}
@@ -1759,8 +1807,17 @@ function App() {
         </AnimatePresence>
       </main>
 
+      {effect && !motionIsReduced && !effect.kind && ['income', 'expenditure'].includes(effect.type) && (
+        <Suspense fallback={null}>
+          <CelebrationOverlay
+            key={effect.id}
+            type={effect.type}
+            onComplete={() => setEffect((current) => current?.id === effect.id ? null : current)}
+          />
+        </Suspense>
+      )}
       <AnimatePresence>
-        {effect && <motion.div
+        {effect && (motionIsReduced || effect.kind || !['income', 'expenditure'].includes(effect.type)) && <motion.div
           key={effect.id}
           className={`submission-effect ${effect.type} ${effect.kind || ''}`}
           style={{ '--module': MODULES[effect.type].color }}
@@ -1817,7 +1874,7 @@ function App() {
         {csvOpen && <CsvModal key="filtered-csv" records={filtered} onClose={() => setCsvOpen(false)} />}
         {accountCsvOpen && <CsvModal key="account-csv" records={csvExportRecords} showTypeSelection onClose={() => setAccountCsvOpen(false)} />}
         {confirmation && <ConfirmationModal confirmation={confirmation} onCancel={() => setConfirmation(null)} onConfirm={confirmPendingAction} />}
-        {toast && <motion.div key="tracker-toast" className="toast" style={{ '--module': MODULES[toastModule]?.color || '#10B981' }} initial={{ y: 30, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 20, opacity: 0 }}>{toast}{lastDeleted && <button onClick={undoLastDelete}>Undo</button>}</motion.div>}
+        {toast && <motion.div key="tracker-toast" className="toast" style={{ '--module': MODULES[toastModule]?.color || '#10B981' }} initial={{ y: -8, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -8, opacity: 0 }}><span className="toast-message">{toast}</span>{lastDeleted && <button onClick={undoLastDelete}>Undo</button>}</motion.div>}
       </AnimatePresence>
     </div>
   );
