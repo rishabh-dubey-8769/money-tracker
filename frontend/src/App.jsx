@@ -1,6 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { createPortal } from 'react-dom';
+import PaginationFooter from './PaginationFooter';
+import { DEFAULT_PAGE_SIZE, deduplicateItems, usePaginatedList } from './pagination';
 import {
   AlertTriangle, Bell, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Download, Flame, History, Home, MoreVertical, Plus,
   Search, X, Pencil, Check, Trash2, ContactRound, TrendingDown, TrendingUp,
@@ -30,10 +32,11 @@ const SUBMISSION_SOUND_URLS = {
   expenditure: '/sounds/expenditure.mp3',
 };
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
-const PAGE_SIZE = 40;
+const PAGE_SIZE = DEFAULT_PAGE_SIZE;
 const STORAGE_KEY = 'money-tracker.records.v1';
 const REMINDERS_KEY = 'money-tracker.reminders.v1';
 const TRASH_KEY = 'money-tracker.trash.v1';
+const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PREFERENCES_KEY = 'money-tracker.preferences.v1';
 
 const rupees = (value) => {
@@ -647,11 +650,32 @@ function readReminders() {
 function readTrash() {
   try {
     const saved = JSON.parse(localStorage.getItem(TRASH_KEY));
-    return Array.isArray(saved) ? saved : [];
+    if (!Array.isArray(saved)) return [];
+    const now = Date.now();
+    const retained = saved.filter((record) => record && typeof record === 'object').map((record) => {
+      const parsedDeletedAt = new Date(record.deletedAt || record.deleted_at || '').getTime();
+      const deletedAt = Number.isFinite(parsedDeletedAt) ? parsedDeletedAt : now;
+      return {
+        ...record,
+        deletedAt: new Date(deletedAt).toISOString(),
+        expiresAt: new Date(deletedAt + TRASH_RETENTION_MS).toISOString(),
+      };
+    }).filter((record) => new Date(record.expiresAt).getTime() > now);
+    if (JSON.stringify(retained) !== JSON.stringify(saved)) {
+      localStorage.setItem(TRASH_KEY, JSON.stringify(retained));
+    }
+    return retained;
   } catch {
     return [];
   }
 }
+const getTrashExpiry = (record) => {
+  const explicitExpiry = new Date(record?.expiresAt || '').getTime();
+  if (Number.isFinite(explicitExpiry)) return explicitExpiry;
+  const deletedAt = new Date(record?.deletedAt || record?.deleted_at || '').getTime();
+  return Number.isFinite(deletedAt) ? deletedAt + TRASH_RETENTION_MS : 0;
+};
+const getTrashDaysRemaining = (record, now = Date.now()) => Math.max(0, Math.ceil((getTrashExpiry(record) - now) / 86400000));
 function readPreferences() {
   try {
     return JSON.parse(localStorage.getItem(PREFERENCES_KEY)) || {};
@@ -664,6 +688,9 @@ function App() {
   const systemReducedMotion = useReducedMotion();
   const [records, setRecords] = useState(readRecords);
   const [deletedRecords, setDeletedRecords] = useState(readTrash);
+  const [trashTotalCount, setTrashTotalCount] = useState(() => readTrash().length);
+  const [trashCursor, setTrashCursor] = useState(null);
+  const [trashHasMore, setTrashHasMore] = useState(false);
   const [preferences, setPreferences] = useState(readPreferences);
   const [lowPower3D, setLowPower3D] = useState(() => localStorage.getItem('money-tracker.low-power-3d') === 'true');
   const [pinLockEnabled, setPinLockEnabled] = useState(() => Boolean(localStorage.getItem('money-tracker.pin-lock')));
@@ -671,6 +698,7 @@ function App() {
   const [unlockPin, setUnlockPin] = useState('');
   const [unlockError, setUnlockError] = useState('');
   const [page, setPage] = useState('home');
+  const [navigationVersion, setNavigationVersion] = useState(0);
   const [activeModule, setActiveModule] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -678,7 +706,7 @@ function App() {
   const [paymentModeFilter, setPaymentModeFilter] = useState('');
   const [range, setRange] = useState({ from: '', to: '' });
   const [sortBy, setSortBy] = useState('newest');
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [paginationResetVersion, setPaginationResetVersion] = useState(0);
   const [fabOpen, setFabOpen] = useState(false);
   const [formType, setFormType] = useState('');
   const [csvOpen, setCsvOpen] = useState(false);
@@ -694,6 +722,7 @@ function App() {
   const toastTimer = useRef(null);
   const searchInputRef = useRef(null);
   const fabWrapRef = useRef(null);
+  const mainScrollRef = useRef(null);
   const [silent, setSilent] = useState(() => localStorage.getItem('money-tracker.silent') === 'true');
   const [authUser, setAuthUser] = useState(null);
   const [remoteMode, setRemoteMode] = useState(false);
@@ -723,6 +752,20 @@ function App() {
       setToastModule('');
     }, duration);
   };
+  const scrollNavigationToTop = () => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
+    mainScrollRef.current?.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
+  };
+  const requestNavigationScrollReset = () => {
+    setNavigationVersion((version) => version + 1);
+    scrollNavigationToTop();
+  };
+  useEffect(() => {
+    scrollNavigationToTop();
+  }, [page, navigationVersion]);
   const confirmPendingAction = async () => {
     const action = confirmation?.onConfirm;
     setConfirmation(null);
@@ -784,6 +827,20 @@ function App() {
     }
   }, [records, reminders, deletedRecords, remoteMode]);
   useEffect(() => {
+    if (!remoteMode) setTrashTotalCount(deletedRecords.length);
+  }, [deletedRecords, remoteMode]);
+  useEffect(() => {
+    if (remoteMode) return undefined;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setDeletedRecords((current) => {
+        const retained = current.filter((record) => getTrashExpiry(record) > now);
+        return retained.length === current.length ? current : retained;
+      });
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [remoteMode]);
+  useEffect(() => {
     localStorage.setItem(PREFERENCES_KEY, JSON.stringify(preferences));
   }, [preferences]);
   useEffect(() => {
@@ -842,7 +899,6 @@ function App() {
         setRemoteCursor(body.nextCursor);
         setRemoteHasMore(Boolean(body.nextCursor));
         setLastSync(new Date().toISOString());
-        setVisibleCount(PAGE_SIZE);
         setApiError('');
       } catch (error) {
         if (error.name !== 'AbortError') setApiError(error.message);
@@ -852,6 +908,23 @@ function App() {
     }, search.trim() ? 220 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [remoteMode, activeModule, range, search, amountSort, sortBy, selectedPerson, statusFilter, paymentModeFilter]);
+  useEffect(() => {
+    if (!remoteMode) return undefined;
+    let active = true;
+    fetch(`${API_BASE}/api/transactions/trash?limit=1`, { credentials: 'include' })
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok || !body.success) throw new Error(body.message || 'Could not load the Bin count.');
+        return body;
+      })
+      .then((body) => {
+        if (active) setTrashTotalCount(Number(body.totalCount) || 0);
+      })
+      .catch((error) => {
+        if (active) setTrashError(error.message);
+      });
+    return () => { active = false; };
+  }, [remoteMode]);
   useEffect(() => {
     const checkDueReminders = () => {
       if (!('Notification' in window) || Notification.permission !== 'granted') return;
@@ -894,6 +967,7 @@ function App() {
       }
       if (event.key === '/' && !popupOpen && !document.activeElement?.matches('input, textarea, select, [contenteditable="true"], [role="combobox"], [role="option"]')) {
         event.preventDefault();
+        requestNavigationScrollReset();
         setPage('home'); setSearchOpen(true);
       }
     };
@@ -908,7 +982,7 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (page !== 'home' || !searchOpen) return undefined;
+    if ((page !== 'home' && page !== 'history') || !searchOpen) return undefined;
     let frame = 0;
     let attempts = 0;
     const focusWhenReady = () => {
@@ -927,14 +1001,14 @@ function App() {
       acc[type] = Number(remoteSummary[type] || 0);
       return acc;
     }
-    acc[type] = records.filter((item) => item.type === type && item.status !== 'deleted')
+    acc[type] = records.filter((item) => item.type === type && item.status !== 'deleted' && !item.deletedAt)
       .reduce((sum, item) => sum + Number(type === 'collect' || type === 'pay'
         ? (item.remainingAmount ?? (item.status === 'settled' ? 0 : item.amount)) : item.amount || 0), 0);
     return acc;
   }, {}), [records, remoteMode, remoteSummary]);
 
   const filtered = useMemo(() => {
-    let result = records.filter((item) => item.status !== 'deleted');
+    let result = deduplicateItems(records.filter((item) => item.status !== 'deleted' && !item.deletedAt));
     if (activeModule) result = result.filter((item) => item.type === activeModule);
     if (selectedPerson) result = result.filter((item) => selectedPerson.phone
       ? normalizePhone(item.phone) === selectedPerson.phone
@@ -960,6 +1034,11 @@ function App() {
     });
     return result;
   }, [records, activeModule, selectedPerson, range, search, statusFilter, paymentModeFilter, sortBy]);
+
+  const transactionResetKey = JSON.stringify([
+    page, activeModule, statusFilter, paymentModeFilter, range.from, range.to,
+    search.trim(), sortBy, selectedPerson?.phone || selectedPerson?.name || '', paginationResetVersion,
+  ]);
 
   const saveRecord = async (record) => {
     let savedRecord = { ...record, id: makeId(), createdAt: Date.now(), remainingAmount: ['collect', 'pay'].includes(record.type) ? record.amount : 0 };
@@ -1045,12 +1124,18 @@ function App() {
           : stats.pendingCounts,
       } : stats);
     }
-    const trashedRecord = { ...removed, deletedAt: new Date().toISOString() };
+    const deletedAt = new Date();
+    const trashedRecord = {
+      ...removed,
+      deletedAt: deletedAt.toISOString(),
+      expiresAt: new Date(deletedAt.getTime() + TRASH_RETENTION_MS).toISOString(),
+    };
     setRecords((current) => current.filter((item) => item.id !== id));
     setDeletedRecords((current) => [trashedRecord, ...current.filter((item) => item.id !== id)]);
+    setTrashTotalCount((count) => count + 1);
     setLastDeleted(trashedRecord);
     window.clearTimeout(toastTimer.current);
-    setToast('Record deleted');
+    setToast('Moved to Bin');
     setToastModule(removed.type);
     toastTimer.current = window.setTimeout(() => {
       setLastDeleted(null);
@@ -1074,15 +1159,16 @@ function App() {
     setSortBy('newest');
     setSearch('');
     setSelectedPerson(null);
-    setVisibleCount(PAGE_SIZE);
   };
   const showHome = () => {
+    requestNavigationScrollReset();
     resetFilters();
     setPage('home');
     setSearchOpen(false);
     setFabOpen(false);
   };
   const navigate = (next) => {
+    requestNavigationScrollReset();
     if (next === 'home') {
       showHome();
       return;
@@ -1100,11 +1186,13 @@ function App() {
     setRange((current) => ({ ...current, [key]: value }));
   };
   const showSearch = () => {
+    requestNavigationScrollReset();
     setPage('home');
     setSearchOpen(true);
     setFabOpen(false);
   };
   const openPerson = (record) => {
+    requestNavigationScrollReset();
     setSelectedPerson({ phone: normalizePhone(record.phone), name: record.name });
     setActiveModule('');
     setRange({ from: '', to: '' });
@@ -1116,7 +1204,7 @@ function App() {
   };
   const loadMore = async () => {
     if (remoteMode) {
-      if (!remoteCursor || remoteLoading) return;
+      if (!remoteCursor || remoteLoading) return false;
       setRemoteLoading(true);
       try {
         const response = await fetch(getTransactionsUrl({
@@ -1129,18 +1217,19 @@ function App() {
         setRecords((current) => [...current, ...body.records.map(normalizeApiRecord)]);
         setRemoteCursor(body.nextCursor);
         setRemoteHasMore(Boolean(body.nextCursor));
-        setVisibleCount((count) => count + PAGE_SIZE);
+        return true;
       } catch (error) {
         setApiError(error.message);
+        return false;
       } finally {
         setRemoteLoading(false);
       }
-      return;
     }
-    setVisibleCount((count) => count + PAGE_SIZE);
+    return true;
   };
   const refreshCurrentView = async () => {
     if (refreshing || remoteLoading) return;
+    setPaginationResetVersion((version) => version + 1);
     setRefreshing(true);
     if (!remoteMode) {
       setRecords(readRecords());
@@ -1163,7 +1252,6 @@ function App() {
       setRemoteStats({ totalCount: body.totalCount, pendingCounts: body.pendingCounts });
       setRemoteCursor(body.nextCursor);
       setRemoteHasMore(Boolean(body.nextCursor));
-      setVisibleCount(PAGE_SIZE);
       setLastSync(new Date().toISOString());
       setApiError('');
       flashToast('Records refreshed');
@@ -1261,33 +1349,89 @@ function App() {
       setRemoteLoading(false);
     }
   };
-  const loadTrash = async () => {
+  const loadTrash = async (filters = null, cursor = null, append = false) => {
     if (!remoteMode) {
-      setDeletedRecords(readTrash().filter((item) => Date.now() - new Date(item.deletedAt).getTime() <= 30 * 86400000));
-      return;
+      const localTrash = readTrash();
+      setDeletedRecords(localTrash);
+      setTrashTotalCount(localTrash.length);
+      setTrashCursor(null);
+      setTrashHasMore(false);
+      return { records: localTrash, totalCount: localTrash.length, nextCursor: null };
     }
-    const response = await fetch(`${API_BASE}/api/transactions/trash`, { credentials: 'include' });
+    const params = new URLSearchParams();
+    if (filters) {
+      params.set('limit', String(PAGE_SIZE));
+      if (filters.type) params.set('type', filters.type);
+      if (filters.paymentMode) params.set('paymentMode', filters.paymentMode);
+      if (filters.deletedFrom) params.set('deletedFrom', filters.deletedFrom);
+      if (filters.deletedTo) params.set('deletedTo', filters.deletedTo);
+      if (filters.window) params.set('window', filters.window);
+      if (filters.sort) params.set('sort', filters.sort);
+      if (filters.search?.trim()) params.set('search', filters.search.trim());
+    }
+    if (cursor) params.set('cursor', cursor);
+    const suffix = params.toString();
+    const response = await fetch(`${API_BASE}/api/transactions/trash${suffix ? `?${suffix}` : ''}`, { credentials: 'include' });
     const body = await response.json();
     if (!response.ok || !body.success) throw new Error(body.message || 'Could not load recently deleted records.');
-    setDeletedRecords(body.records);
+    setDeletedRecords((current) => append ? [...current, ...body.records] : body.records);
+    setTrashTotalCount(Number(body.totalCount) || 0);
+    setTrashCursor(body.nextCursor || null);
+    setTrashHasMore(Boolean(body.nextCursor));
+    return body;
   };
   const openTrash = async () => {
     setTrashLoading(true);
     setTrashError('');
     try {
-      await loadTrash();
+      await loadTrash({});
     } catch (error) {
       setTrashError(error.message);
     } finally {
       setTrashLoading(false);
     }
   };
+  const refreshTrashPage = async (filters) => {
+    setTrashLoading(true);
+    setTrashError('');
+    try {
+      await loadTrash(filters);
+    } catch (error) {
+      setTrashError(error.message);
+    } finally {
+      setTrashLoading(false);
+    }
+  };
+  const loadMoreTrashPage = async (filters, cursor) => {
+    if (!remoteMode || !cursor || trashLoading) return false;
+    setTrashLoading(true);
+    setTrashError('');
+    try {
+      await loadTrash(filters, cursor, true);
+      return true;
+    } catch (error) {
+      setTrashError(error.message);
+      return false;
+    } finally {
+      setTrashLoading(false);
+    }
+  };
+  const showTrash = () => {
+    requestNavigationScrollReset();
+    setPage('trash');
+    setSearchOpen(false);
+    setSearch('');
+    setFabOpen(false);
+    setTrashError('');
+  };
   const restoreDeleted = async (record) => {
+    let restoredRecord = { ...record, deletedAt: null, expiresAt: null };
     if (remoteMode) {
       const response = await fetch(`${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/restore`, { method: 'POST', credentials: 'include' });
       const body = await response.json();
       if (!response.ok || !body.success) throw new Error(body.message || 'Could not restore this record.');
-      setRecords((current) => [normalizeApiRecord(body.record), ...current.filter((item) => item.id !== record.id)]);
+      restoredRecord = normalizeApiRecord(body.record);
+      setRecords((current) => [restoredRecord, ...current.filter((item) => item.id !== record.id)]);
       setRemoteSummary((summary) => summary ? {
         ...summary,
         [record.type]: Number(summary[record.type] || 0) + (['collect', 'pay'].includes(record.type) ? record.remainingAmount ?? record.amount : record.amount),
@@ -1300,9 +1444,11 @@ function App() {
           : stats.pendingCounts,
       } : stats);
     } else {
-      setRecords((current) => [record, ...current]);
+      setRecords((current) => [restoredRecord, ...current]);
     }
     setDeletedRecords((current) => current.filter((item) => item.id !== record.id));
+    setTrashTotalCount((count) => Math.max(0, count - 1));
+    setLastDeleted((current) => current?.id === record.id ? null : current);
     flashToast('Record restored');
   };
   const permanentlyDelete = async (record) => {
@@ -1312,6 +1458,7 @@ function App() {
       if (!response.ok || !body.success) throw new Error(body.message || 'Could not permanently delete this record.');
     }
     setDeletedRecords((current) => current.filter((item) => item.id !== record.id));
+    setTrashTotalCount((count) => Math.max(0, count - 1));
     flashToast('Record permanently deleted');
   };
   const updateProfile = async (details) => {
@@ -1365,6 +1512,9 @@ function App() {
     setRecords([]);
     setReminders([]);
     setDeletedRecords([]);
+    setTrashTotalCount(0);
+    setTrashCursor(null);
+    setTrashHasMore(false);
     localStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(REMINDERS_KEY);
     localStorage.removeItem(TRASH_KEY);
@@ -1469,6 +1619,36 @@ function App() {
       ))}
     </div>
   );
+  const renderTransactionFilterPanel = () => (
+    <div className="filter-panel">
+      {searchOpen && <label className="search-field">
+        <Search size={17} aria-hidden="true" />
+        <input id="global-search" ref={searchInputRef} className="search-input" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name, phone, note…" aria-label="Search transactions" />
+        {search && <button type="button" className="search-clear" onClick={() => { setSearch(''); searchInputRef.current?.focus(); }} aria-label="Clear search"><X size={18} /></button>}
+      </label>}
+      <div className="filter-grid">
+        <div className="filter-control"><SciFiSelect label="Transaction type" tone={MODULES[activeModule]?.color} value={activeModule} onChange={setActiveModule} options={[
+          { value: '', label: 'All Transactions' }, { value: 'income', label: 'Earnings' }, { value: 'expenditure', label: 'Expenditure' }, { value: 'collect', label: 'To Collect' }, { value: 'pay', label: 'To Pay' },
+        ]} /></div>
+        <div className="filter-control"><SciFiSelect label="Payment status" emptyLabel="Payment status" value={statusFilter} onChange={setStatusFilter} options={[
+          { value: '', label: 'All Status' }, { value: 'pending', label: 'Pending' }, { value: 'settled', label: 'Settled / Completed' }, { value: 'overdue', label: 'Overdue' },
+        ]} /></div>
+        <div className="filter-control"><SciFiSelect label="Sort" displayPrefix="↑↓" value={sortBy} onChange={setSortBy} options={[
+          { value: 'newest', label: 'Latest' }, { value: 'oldest', label: 'Oldest First' }, { value: 'amount-high', label: 'Amount: High → Low' }, { value: 'amount-low', label: 'Amount: Low → High' }, { value: 'name', label: 'Name: A → Z' },
+        ]} /></div>
+        <div className="filter-control"><SciFiSelect label="Payment mode" emptyLabel="Payment mode" value={paymentModeFilter} onChange={setPaymentModeFilter} options={[
+          { value: '', label: 'All Modes' }, { value: 'UPI', label: 'UPI' }, { value: 'Cash', label: 'Cash' }, { value: 'Cheque', label: 'Cheque' },
+        ]} /></div>
+        <div className="filter-control"><DatePicker displayPrefix="From" label="From Date" tone={MODULES[activeModule]?.color} value={range.from} max={range.to || undefined} onChange={(value) => updateDateRange('from', value)} /></div>
+        <div className="filter-control"><DatePicker displayPrefix="To" label="To Date" tone={MODULES[activeModule]?.color} value={range.to} min={range.from || undefined} onChange={(value) => updateDateRange('to', value)} /></div>
+      </div>
+      <div className="filter-actions">
+        {hasActiveFilters && <button type="button" className="reset-filters" onClick={resetFilters}><RotateCcw size={14} />Reset filters</button>}
+        <button type="button" className="icon-button" onClick={() => setCsvOpen(true)} aria-label="Download filtered transactions as CSV"><Download size={18} /><span>Download CSV</span></button>
+      </div>
+    </div>
+  );
+  const binCount = remoteMode ? trashTotalCount : deletedRecords.length;
   const handleAmbientPointer = (event) => {
     if (motionIsReduced || event.pointerType !== 'mouse') return;
     const bounds = event.currentTarget.getBoundingClientRect();
@@ -1496,39 +1676,13 @@ function App() {
         <span>{new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</span>
       </header>
 
-      <main className="app-main">
+      <main className="app-main" ref={mainScrollRef}>
         {apiError && <div className="api-error" role="status"><span>{apiError}</span><button onClick={() => setApiError('')} aria-label="Dismiss error"><X size={15} /></button></div>}
         <AnimatePresence mode="wait">
           {page === 'home' && (
             <motion.section key="home" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
               {totalsCards}
-              <div className="filter-panel">
-                {searchOpen && <label className="search-field">
-                  <Search size={17} aria-hidden="true" />
-                  <input id="global-search" ref={searchInputRef} className="search-input" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name, phone, note…" aria-label="Search transactions" />
-                  {search && <button type="button" className="search-clear" onClick={() => { setSearch(''); searchInputRef.current?.focus(); }} aria-label="Clear search"><X size={18} /></button>}
-                </label>}
-                <div className="filter-grid">
-                  <div className="filter-control"><SciFiSelect label="Transaction type" tone={MODULES[activeModule]?.color} value={activeModule} onChange={setActiveModule} options={[
-                    { value: '', label: 'All Transactions' }, { value: 'income', label: 'Earnings' }, { value: 'expenditure', label: 'Expenditure' }, { value: 'collect', label: 'To Collect' }, { value: 'pay', label: 'To Pay' },
-                  ]} /></div>
-                  <div className="filter-control"><SciFiSelect label="Payment status" emptyLabel="Payment status" value={statusFilter} onChange={setStatusFilter} options={[
-                    { value: '', label: 'All Status' }, { value: 'pending', label: 'Pending' }, { value: 'settled', label: 'Settled / Completed' }, { value: 'overdue', label: 'Overdue' },
-                  ]} /></div>
-                  <div className="filter-control"><SciFiSelect label="Sort" displayPrefix="↑↓" value={sortBy} onChange={setSortBy} options={[
-                    { value: 'newest', label: 'Latest' }, { value: 'oldest', label: 'Oldest First' }, { value: 'amount-high', label: 'Amount: High → Low' }, { value: 'amount-low', label: 'Amount: Low → High' }, { value: 'name', label: 'Name: A → Z' },
-                  ]} /></div>
-                  <div className="filter-control"><SciFiSelect label="Payment mode" emptyLabel="Payment mode" value={paymentModeFilter} onChange={setPaymentModeFilter} options={[
-                    { value: '', label: 'All Modes' }, { value: 'UPI', label: 'UPI' }, { value: 'Cash', label: 'Cash' }, { value: 'Cheque', label: 'Cheque' },
-                  ]} /></div>
-                  <div className="filter-control"><DatePicker displayPrefix="From" label="From Date" tone={MODULES[activeModule]?.color} value={range.from} max={range.to || undefined} onChange={(value) => updateDateRange('from', value)} /></div>
-                  <div className="filter-control"><DatePicker displayPrefix="To" label="To Date" tone={MODULES[activeModule]?.color} value={range.to} min={range.from || undefined} onChange={(value) => updateDateRange('to', value)} /></div>
-                </div>
-                <div className="filter-actions">
-                  {hasActiveFilters && <button type="button" className="reset-filters" onClick={resetFilters}><RotateCcw size={14} />Reset filters</button>}
-                  <button type="button" className="icon-button" onClick={() => setCsvOpen(true)} aria-label="Download filtered transactions as CSV"><Download size={18} /><span>Download CSV</span></button>
-                </div>
-              </div>
+              {renderTransactionFilterPanel()}
               <div className="feed-heading">
                 <div><span>Activity</span><h1>{activeModule ? MODULES[activeModule].label : 'All Transactions'}</h1></div>
                 <div className="feed-count-actions">
@@ -1536,37 +1690,70 @@ function App() {
                   <RecordRefreshButton refreshing={refreshing || (remoteMode && remoteLoading)} onRefresh={refreshCurrentView} />
                 </div>
               </div>
-              <TransactionList records={filtered.slice(0, visibleCount)} onOpen={openPerson} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} emptyType={activeModule} />
-              {(remoteMode ? remoteHasMore : filtered.length > visibleCount) && <button className="load-more" onClick={loadMore} disabled={remoteLoading}>{remoteLoading ? 'Loading…' : 'Load 40 more'}</button>}
+              <TransactionList records={filtered} onOpen={openPerson} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} emptyType={activeModule} hasMore={remoteMode && remoteHasMore} loading={remoteLoading} onLoadMore={loadMore} resetKey={transactionResetKey} />
             </motion.section>
           )}
 
           {page === 'person' && (
             <motion.section key="person" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
               <button className="back-button" onClick={() => navigate('home')}>← Back</button>
-              <PersonLedger records={filtered} person={selectedPerson?.name || ''} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} refreshing={refreshing || (remoteMode && remoteLoading)} onRefresh={refreshCurrentView} />
-              {remoteMode && remoteHasMore && <button className="load-more" onClick={loadMore} disabled={remoteLoading}>{remoteLoading ? 'Loading…' : 'Load 40 more'}</button>}
+              <PersonLedger records={filtered} person={selectedPerson?.name || ''} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} refreshing={refreshing || (remoteMode && remoteLoading)} onRefresh={refreshCurrentView} hasMore={remoteMode && remoteHasMore} loading={remoteLoading} onLoadMore={loadMore} resetKey={transactionResetKey} />
             </motion.section>
           )}
 
           {page === 'reminder' && (
             <motion.section key="reminder" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
               <div className="page-title"><div><span>Scheduled alerts</span><h1>Reminders</h1></div><button className="circle-add" onClick={() => setFormType('reminder')}><Plus /></button></div>
-              <ReminderPage records={records} reminders={reminders} />
+              <ReminderPage records={records} reminders={reminders} hasMore={remoteMode && remoteHasMore} loading={remoteLoading} onLoadMore={loadMore} resetKey={transactionResetKey} />
             </motion.section>
           )}
 
           {page === 'history' && (
             <motion.section key="history" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
-              <div className="page-title"><div><span>Complete ledger</span><h1>History</h1></div><button className="icon-button" onClick={() => setCsvOpen(true)}><Download size={18} /></button></div>
-              <TransactionList records={filtered.slice(0, visibleCount)} onOpen={openPerson} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} />
-              {(remoteMode ? remoteHasMore : filtered.length > visibleCount) && <button className="load-more" onClick={loadMore} disabled={remoteLoading}>{remoteLoading ? 'Loading…' : 'Load 40 more'}</button>}
+              <div className="page-title history-page-title">
+                <div><span>Complete ledger</span><h1>History</h1></div>
+                <div className="history-page-actions">
+                  <button type="button" className="bin-entry-button" onClick={showTrash} aria-label={`Open Bin, ${binCount} deleted records`}>
+                    <Trash2 size={17} /><span>Bin</span><b>{binCount}</b>
+                  </button>
+                  <button type="button" className="icon-button" onClick={() => { if (searchOpen) setSearch(''); setSearchOpen(!searchOpen); }} aria-label={searchOpen ? 'Close History search' : 'Search History'}><Search size={17} /></button>
+                </div>
+              </div>
+              {renderTransactionFilterPanel()}
+              <div className="feed-heading">
+                <div><span>Activity</span><h1>{activeModule ? MODULES[activeModule].label : 'All Transactions'}</h1></div>
+                <div className="feed-count-actions">
+                  <b>{filtered.length} {filtered.length === 1 ? 'record' : 'records'}</b>
+                  <RecordRefreshButton refreshing={refreshing || (remoteMode && remoteLoading)} onRefresh={refreshCurrentView} />
+                </div>
+              </div>
+              <TransactionList records={filtered} onOpen={openPerson} onDelete={deleteRecord} onRequestConfirm={setConfirmation} onSettled={setSettlementRecord} reducedMotion={motionIsReduced} flippingRecordId={flippingRecordId} hasMore={remoteMode && remoteHasMore} loading={remoteLoading} onLoadMore={loadMore} resetKey={transactionResetKey} />
+            </motion.section>
+          )}
+
+          {page === 'trash' && (
+            <motion.section key="trash" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
+              <button className="back-button" onClick={() => navigate('history')}>← Back to History</button>
+              <TrashBinPage
+                records={deletedRecords}
+                remoteMode={remoteMode}
+                loading={trashLoading}
+                error={trashError}
+                cursor={trashCursor}
+                hasMore={trashHasMore}
+                totalCount={trashTotalCount}
+                onRefresh={refreshTrashPage}
+                onLoadMore={loadMoreTrashPage}
+                onRestore={restoreDeleted}
+                onPermanentlyDelete={permanentlyDelete}
+                onRequestConfirm={setConfirmation}
+              />
             </motion.section>
           )}
 
           {page === 'account' && (
             <motion.section key="account" className="page route-stage" {...stageMotion} transition={{ type: 'spring', stiffness: 190, damping: 24 }}>
-              <AccountPage user={authUser} apiError={apiError} records={records} reminders={reminders} deletedRecords={deletedRecords} remoteStats={remoteStats} remoteMode={remoteMode} remoteLoading={remoteLoading} lastSync={lastSync} preferences={preferences} onPreferencesChange={setPreferences} lowPower3D={lowPower3D} onLowPower3DChange={setLowPower3D} reducedMotion3D={reducedMotion3D} onReducedMotion3DChange={setReducedMotion3D} pinLockEnabled={pinLockEnabled} onEnablePinLock={enablePinLock} onDisablePinLock={disablePinLock} onRequestConfirm={setConfirmation} onLockNow={() => setAppLocked(true)} onBackToTracker={() => navigate('home')} onSignIn={signIn} onSignUp={signUp} onSendOtp={sendOtp} onVerifyOtp={verifyOtp} onResetPassword={resetPassword} onSignOut={signOut} onUpdateProfile={updateProfile} onSendEmailChangeOtp={sendEmailChangeOtp} onVerifyEmailChangeOtp={verifyEmailChangeOtp} onChangeEmail={changeEmail} onForceSync={forceSync} onExportCsv={openFullCsvExport} onExportJson={exportJsonBackup} onImportBackup={importLocalBackup} onOpenTrash={openTrash} trashLoading={trashLoading} trashError={trashError} onRestoreDeleted={restoreDeleted} onPermanentlyDelete={permanentlyDelete} onClear={clearLocalData} silent={silent} onSilentChange={(value) => { setSilent(value); localStorage.setItem('money-tracker.silent', String(value)); }} />
+              <AccountPage user={authUser} apiError={apiError} records={records} reminders={reminders} deletedRecords={deletedRecords} remoteStats={remoteStats} remoteMode={remoteMode} remoteLoading={remoteLoading} lastSync={lastSync} preferences={preferences} onPreferencesChange={setPreferences} lowPower3D={lowPower3D} onLowPower3DChange={setLowPower3D} reducedMotion3D={reducedMotion3D} onReducedMotion3DChange={setReducedMotion3D} pinLockEnabled={pinLockEnabled} onEnablePinLock={enablePinLock} onDisablePinLock={disablePinLock} onRequestConfirm={setConfirmation} onLockNow={() => setAppLocked(true)} onBackToTracker={() => navigate('home')} onSignIn={signIn} onSignUp={signUp} onSendOtp={sendOtp} onVerifyOtp={verifyOtp} onResetPassword={resetPassword} onSignOut={signOut} onUpdateProfile={updateProfile} onSendEmailChangeOtp={sendEmailChangeOtp} onVerifyEmailChangeOtp={verifyEmailChangeOtp} onChangeEmail={changeEmail} onForceSync={forceSync} onExportCsv={openFullCsvExport} onExportJson={exportJsonBackup} onImportBackup={importLocalBackup} onOpenTrash={openTrash} onLoadMoreTrash={loadMoreTrashPage} trashCursor={trashCursor} trashHasMore={trashHasMore} trashTotalCount={trashTotalCount} trashLoading={trashLoading} trashError={trashError} onRestoreDeleted={restoreDeleted} onPermanentlyDelete={permanentlyDelete} onClear={clearLocalData} silent={silent} onSilentChange={(value) => { setSilent(value); localStorage.setItem('money-tracker.silent', String(value)); }} />
             </motion.section>
           )}
         </AnimatePresence>
@@ -1607,7 +1794,11 @@ function App() {
           {[
             ['home', 'Home', Home], ['search', 'Search', Search], ['reminder', 'Reminder', Bell], ['history', 'History', History], ['account', 'Account', CircleUserRound],
           ].map(([key, label, Icon]) => {
-            const active = key === 'search' ? page === 'home' && searchOpen : page === key && !searchOpen;
+            const active = key === 'search'
+              ? page === 'home' && searchOpen
+              : key === 'history'
+                ? (page === 'history' || page === 'trash')
+                : page === key && !searchOpen;
             const onClick = key === 'home' ? showHome : key === 'search' ? showSearch : () => navigate(key);
             return <button type="button" key={key} className={active ? 'active' : ''} aria-label={label} aria-current={active ? 'page' : undefined} onClick={onClick}>
               <Icon size={21} /><span>{label}</span>{key === 'reminder' && <i className="notify-dot" />}
@@ -1617,7 +1808,7 @@ function App() {
       </>, document.body)}
 
       <AnimatePresence>
-        {formType && <TransactionForm key={`transaction-form-${formType}`} type={formType} defaultPaymentMode={preferences.paymentMode || 'UPI'} onClose={() => setFormType('')} onSave={saveRecord} records={records} onReminderSave={(reminder) => {
+        {formType && <TransactionForm key={`transaction-form-${formType}`} type={formType} defaultPaymentMode={preferences.paymentMode || 'UPI'} onClose={() => setFormType('')} onSave={saveRecord} records={records} remoteHasMore={remoteMode && remoteHasMore} remoteLoading={remoteLoading} onLoadMore={loadMore} resetKey={transactionResetKey} onReminderSave={(reminder) => {
           setReminders((current) => [{ ...reminder, id: makeId() }, ...current]);
           setFormType('');
           flashToast('Reminder added');
@@ -1632,10 +1823,25 @@ function App() {
   );
 }
 
-function TransactionList({ records, onOpen, onDelete, onRequestConfirm, onSettled, reducedMotion = false, flippingRecordId, emptyType = '' }) {
-  if (!records.length) return <div className="empty-state" style={{ '--empty-tone': MODULES[emptyType]?.color || '#00E5FF' }}><div className="empty-orb" aria-hidden="true"><span>₹</span></div><h3>No records found</h3><p>Try another filter or add a transaction.</p></div>;
-  return <div className="transaction-list">
-    {records.map((item, index) => {
+function TransactionList({
+  records, onOpen, onDelete, onRequestConfirm, onSettled, reducedMotion = false,
+  flippingRecordId, emptyType = '', hasMore = false, loading = false, onLoadMore, resetKey,
+}) {
+  const pagination = usePaginatedList(records, { pageSize: PAGE_SIZE, hasMore, loading, onLoadMore, resetKey });
+  if (!pagination.totalCount) return <>
+    <div className="empty-state" style={{ '--empty-tone': MODULES[emptyType]?.color || '#00E5FF' }}><div className="empty-orb" aria-hidden="true"><span>₹</span></div><h3>No records found</h3><p>Try another filter or add a transaction.</p></div>
+    <PaginationFooter
+      visibleCount={0}
+      totalCount={hasMore ? null : 0}
+      hasMore={pagination.canLoadMore}
+      loading={loading}
+      onLoadMore={pagination.loadMore}
+      pageSize={PAGE_SIZE}
+    />
+  </>;
+  return <>
+    <div className="transaction-list">
+    {pagination.items.map((item, index) => {
       const meta = MODULES[item.type];
       const isSettlement = ['collect', 'pay'].includes(item.type);
       const settled = isSettlement && ['settled', 'completed'].includes(item.status);
@@ -1645,7 +1851,8 @@ function TransactionList({ records, onOpen, onDelete, onRequestConfirm, onSettle
         confirmLabel: 'Delete transaction',
         onConfirm: () => onDelete(item.id),
       });
-      return <motion.article className={`transaction-row ${flippingRecordId === item.id && !reducedMotion ? 'is-flipping' : ''} ${settled && !reducedMotion ? 'is-settled' : ''}`} key={item.id} style={{ '--module': meta.color }} initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 20, z: -35, rotateX: -13, scale: 0.94 }} whileInView={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, z: 0, rotateX: 0, scale: 1 }} viewport={{ once: true, amount: 0.15 }} transition={{ delay: reducedMotion ? 0 : Math.min(index * 0.018, 0.2), type: 'spring', stiffness: 160, damping: 22 }}>
+      const key = item.id ?? item.idempotencyKey ?? item.idempotency_key ?? `${item.name || 'record'}-${item.date || ''}-${item.createdAt || index}`;
+      return <motion.article className={`transaction-row ${flippingRecordId === item.id && !reducedMotion ? 'is-flipping' : ''} ${settled && !reducedMotion ? 'is-settled' : ''}`} key={key} style={{ '--module': meta.color }} initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 20, z: -35, rotateX: -13, scale: 0.94 }} whileInView={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, z: 0, rotateX: 0, scale: 1 }} viewport={{ once: true, amount: 0.15 }} transition={{ delay: reducedMotion ? 0 : Math.min(index * 0.018, 0.2), type: 'spring', stiffness: 160, damping: 22 }}>
         <div className="transaction-inner">
           <div className="transaction-face transaction-face-front">
             <button className="row-main" onClick={() => onOpen(item)}>
@@ -1661,7 +1868,16 @@ function TransactionList({ records, onOpen, onDelete, onRequestConfirm, onSettle
         </div>
       </motion.article>;
     })}
-  </div>;
+    </div>
+    <PaginationFooter
+      visibleCount={pagination.visibleCount}
+      totalCount={hasMore ? null : pagination.totalCount}
+      hasMore={pagination.canLoadMore}
+      loading={loading}
+      onLoadMore={pagination.loadMore}
+      pageSize={PAGE_SIZE}
+    />
+  </>;
 }
 
 function RecordRefreshButton({ refreshing, onRefresh }) {
@@ -1721,7 +1937,10 @@ function RowActions({ item, isSettlement, settled, onSettled, onRequestDelete })
   </>;
 }
 
-function TransactionForm({ type, defaultPaymentMode = 'UPI', onClose, onSave, records, onReminderSave }) {
+function TransactionForm({
+  type, defaultPaymentMode = 'UPI', onClose, onSave, records, onReminderSave,
+  remoteHasMore = false, remoteLoading = false, onLoadMore, resetKey,
+}) {
   const meta = type === 'reminder' ? { label: 'New Reminder', color: '#38BDF8' } : MODULES[type];
   const [draft, setDraft] = useState(() => {
     try { return JSON.parse(sessionStorage.getItem(`draft-${type}`) || '{}'); } catch { return {}; }
@@ -1782,11 +2001,19 @@ function TransactionForm({ type, defaultPaymentMode = 'UPI', onClose, onSave, re
     }
   };
 
+  const savedContacts = useMemo(() => [...new Map(records.filter((item) => item.name).map((item) => {
+    const id = normalizePhone(item.phone) || item.name.toLowerCase();
+    return [id, { id, name: item.name, phone: item.phone || '' }];
+  })).values()].filter((item) => `${item.name} ${item.phone}`.toLowerCase().includes(contactSearch.toLowerCase())), [records, contactSearch]);
+  const contactPagination = usePaginatedList(savedContacts, {
+    pageSize: PAGE_SIZE,
+    hasMore: remoteHasMore,
+    loading: remoteLoading,
+    onLoadMore,
+    resetKey: `${contactSearch}:${resetKey || ''}`,
+  });
+
   if (type === 'reminder') return <ReminderForm onClose={onClose} onSave={onReminderSave} />;
-  const savedContacts = [...new Map(records.filter((item) => item.name).map((item) => [
-    normalizePhone(item.phone) || item.name.toLowerCase(),
-    { name: item.name, phone: item.phone || '' },
-  ])).values()].filter((item) => `${item.name} ${item.phone}`.toLowerCase().includes(contactSearch.toLowerCase()));
   return <motion.div className="sheet-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <motion.form className="transaction-sheet" style={{ '--module': meta.color }} onClick={(event) => event.stopPropagation()} onSubmit={save} initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }} transition={{ type: 'spring', damping: 28, stiffness: 260 }}>
       <div className="sheet-grip" /><div className="sheet-head"><div><span>New entry</span><h2>{meta.short}</h2></div><button type="button" aria-label="Close transaction form" onClick={onClose}><X /></button></div>
@@ -1812,11 +2039,19 @@ function TransactionForm({ type, defaultPaymentMode = 'UPI', onClose, onSave, re
       {contactOpen && <div className="contact-overlay" onClick={(event) => { if (event.target === event.currentTarget) setContactOpen(false); }}><div className="contact-dialog" onClick={(event) => event.stopPropagation()}>
         <div className="sheet-head"><div><span>Saved contacts</span><h2>Choose a person</h2></div><button type="button" aria-label="Close contacts" onClick={() => setContactOpen(false)}><X /></button></div>
         <input className="contact-search" value={contactSearch} onChange={(event) => setContactSearch(event.target.value)} placeholder="Search name or number" autoFocus />
-        <div className="contact-results">{savedContacts.map((contact) => <button type="button" key={`${contact.name}-${contact.phone}`} onClick={() => { setDraft((d) => ({ ...d, name: contact.name, phone: sanitizeMobile(contact.phone) })); setContactOpen(false); }}>
+        <div className="contact-results">{contactPagination.items.map((contact) => <button type="button" key={contact.id} onClick={() => { setDraft((d) => ({ ...d, name: contact.name, phone: sanitizeMobile(contact.phone) })); setContactOpen(false); }}>
           <span className="row-avatar">{contact.name[0].toUpperCase()}</span><span>{contact.name}<small>{contact.phone || 'No number saved'}</small></span><Check size={17} />
         </button>)}
           {!savedContacts.length && <p className="muted">No saved contacts yet. Enter the details manually or use the device contact picker on a supported browser.</p>}
         </div>
+        <PaginationFooter
+          visibleCount={contactPagination.visibleCount}
+          totalCount={remoteHasMore ? null : contactPagination.totalCount}
+          hasMore={contactPagination.canLoadMore}
+          loading={remoteLoading}
+          onLoadMore={contactPagination.loadMore}
+          pageSize={PAGE_SIZE}
+        />
         <button type="button" className="done-button" onClick={() => setContactOpen(false)}>Done</button>
       </div></div>}
     </motion.form>
@@ -1878,24 +2113,42 @@ function ReminderForm({ onClose, onSave }) {
   </motion.div>;
 }
 
-function ReminderPage({ records, reminders }) {
-  const dueItems = records.filter((item) => (item.type === 'collect' || item.type === 'pay') && item.remindMe && item.dueDate && item.status !== 'settled')
-    .map((item) => ({ ...item, reminderDate: item.dueDate, title: item.type === 'collect' ? `Collect from ${item.name}` : `Pay ${item.name}`, reminderAmount: item.remainingAmount ?? item.amount }));
-  const allReminders = [...reminders.map((item) => ({ ...item, reminderDate: item.date })), ...dueItems]
-    .sort((a, b) => a.reminderDate.localeCompare(b.reminderDate));
-  if (!allReminders.length) return <div className="empty-state" style={{ '--empty-tone': '#B84DFF' }}><div className="empty-orb" aria-hidden="true"><Bell size={24} /></div><h3>No due reminders</h3><p>Due-date reminders will appear here.</p></div>;
-  return <div className="reminder-list">{allReminders.map((item) => <article key={item.id} style={{ '--module': MODULES[item.type]?.color || '#38BDF8' }}>
-    <span className="ring"><Bell size={18} /></span><div><b>{item.title || item.name}</b><small>{item.reminderDate}{item.time ? ` • ${item.time}` : ''}</small></div><strong>{item.reminderAmount ? rupees(item.reminderAmount) : 'Reminder'}</strong>
-  </article>)}</div>;
+function ReminderPage({ records, reminders, hasMore = false, loading = false, onLoadMore, resetKey }) {
+  const allReminders = useMemo(() => {
+    const dueItems = records.filter((item) => (item.type === 'collect' || item.type === 'pay') && item.remindMe && item.dueDate && item.status !== 'settled')
+      .map((item) => ({ ...item, reminderDate: item.dueDate, title: item.type === 'collect' ? `Collect from ${item.name}` : `Pay ${item.name}`, reminderAmount: item.remainingAmount ?? item.amount }));
+    return [...reminders.map((item) => ({ ...item, reminderDate: item.date })), ...dueItems]
+      .sort((a, b) => a.reminderDate.localeCompare(b.reminderDate));
+  }, [records, reminders]);
+  const pagination = usePaginatedList(allReminders, { pageSize: PAGE_SIZE, hasMore, loading, onLoadMore, resetKey });
+  return <>
+    {pagination.totalCount ? <div className="reminder-list">{pagination.items.map((item, index) => {
+      const key = item.id ?? item.idempotencyKey ?? item.idempotency_key ?? `${item.title || item.name}-${item.reminderDate}-${index}`;
+      return <article key={key} style={{ '--module': MODULES[item.type]?.color || '#38BDF8' }}>
+        <span className="ring"><Bell size={18} /></span><div><b>{item.title || item.name}</b><small>{item.reminderDate}{item.time ? ` • ${item.time}` : ''}</small></div><strong>{item.reminderAmount ? rupees(item.reminderAmount) : 'Reminder'}</strong>
+      </article>;
+    })}</div> : <div className="empty-state" style={{ '--empty-tone': '#B84DFF' }}><div className="empty-orb" aria-hidden="true"><Bell size={24} /></div><h3>No due reminders</h3><p>Due-date reminders will appear here.</p></div>}
+    <PaginationFooter
+      visibleCount={pagination.visibleCount}
+      totalCount={hasMore ? null : pagination.totalCount}
+      hasMore={pagination.canLoadMore}
+      loading={loading}
+      onLoadMore={pagination.loadMore}
+      pageSize={PAGE_SIZE}
+    />
+  </>;
 }
 
-function PersonLedger({ records, person, onDelete, onRequestConfirm, onSettled, reducedMotion, flippingRecordId, refreshing, onRefresh }) {
+function PersonLedger({
+  records, person, onDelete, onRequestConfirm, onSettled, reducedMotion, flippingRecordId,
+  refreshing, onRefresh, hasMore, loading, onLoadMore, resetKey,
+}) {
   const [dateRange, setDateRange] = useState({ from: '', to: '' });
   const [paymentMode, setPaymentMode] = useState('');
   const [paymentStatus, setPaymentStatus] = useState('');
   const [sortByAmount, setSortByAmount] = useState('newest');
   const visibleRecords = useMemo(() => {
-    let result = records.filter((record) => record.status !== 'deleted');
+    let result = records.filter((record) => record.status !== 'deleted' && !record.deletedAt);
     if (dateRange.from) result = result.filter((record) => record.date >= dateRange.from);
     if (dateRange.to) result = result.filter((record) => record.date <= dateRange.to);
     if (paymentMode) result = result.filter((record) => record.paymentMode === paymentMode);
@@ -1932,7 +2185,184 @@ function PersonLedger({ records, person, onDelete, onRequestConfirm, onSettled, 
       <b>{visibleRecords.length} {visibleRecords.length === 1 ? 'record' : 'records'}</b>
       <RecordRefreshButton refreshing={refreshing} onRefresh={onRefresh} />
     </div>
-    <TransactionList records={visibleRecords} onOpen={() => {}} onDelete={onDelete} onRequestConfirm={onRequestConfirm} onSettled={onSettled} reducedMotion={reducedMotion} flippingRecordId={flippingRecordId} />
+    <TransactionList
+      records={visibleRecords}
+      onOpen={() => {}}
+      onDelete={onDelete}
+      onRequestConfirm={onRequestConfirm}
+      onSettled={onSettled}
+      reducedMotion={reducedMotion}
+      flippingRecordId={flippingRecordId}
+      hasMore={hasMore}
+      loading={loading}
+      onLoadMore={onLoadMore}
+      resetKey={JSON.stringify([resetKey, dateRange, paymentMode, paymentStatus, sortByAmount])}
+    />
+  </>;
+}
+
+function TrashBinPage({ records, remoteMode, loading, error, cursor, hasMore, totalCount, onRefresh, onLoadMore, onRestore, onPermanentlyDelete, onRequestConfirm }) {
+  const [filters, setFilters] = useState({
+    type: '',
+    paymentMode: '',
+    deletedFrom: '',
+    deletedTo: '',
+    window: '',
+    sort: 'deleted-newest',
+    search: '',
+  });
+  const [actionError, setActionError] = useState('');
+  const searchTimer = useRef(null);
+  const filterRef = useRef(filters);
+  filterRef.current = filters;
+
+  useEffect(() => {
+    if (remoteMode) onRefresh(filters);
+    return () => window.clearTimeout(searchTimer.current);
+  }, [remoteMode]);
+
+  const updateFilter = (key, value) => {
+    const updated = { ...filterRef.current, [key]: value };
+    filterRef.current = updated;
+    setFilters(updated);
+    if (!remoteMode) return;
+    window.clearTimeout(searchTimer.current);
+    searchTimer.current = window.setTimeout(() => onRefresh(updated), key === 'search' ? 240 : 0);
+  };
+  const resetFilters = () => {
+    const defaults = {
+      type: '', paymentMode: '', deletedFrom: '', deletedTo: '',
+      window: '', sort: 'deleted-newest', search: '',
+    };
+    filterRef.current = defaults;
+    setFilters(defaults);
+    if (remoteMode) onRefresh(defaults);
+  };
+  const filteredRecords = useMemo(() => {
+    const now = Date.now();
+    const search = filters.search.trim().toLowerCase();
+    const result = records.filter((record) => {
+      const deletedTime = new Date(record.deletedAt || '').getTime();
+      const deletedDate = Number.isFinite(deletedTime) ? new Date(deletedTime).toISOString().slice(0, 10) : '';
+      const daysRemaining = getTrashDaysRemaining(record, now);
+      if (getTrashExpiry(record) <= now) return false;
+      if (filters.type && record.type !== filters.type) return false;
+      if (filters.paymentMode && record.paymentMode !== filters.paymentMode) return false;
+      if (filters.deletedFrom && deletedDate < filters.deletedFrom) return false;
+      if (filters.deletedTo && deletedDate > filters.deletedTo) return false;
+      if (filters.window === 'expiring-soon' && (daysRemaining < 1 || daysRemaining > 7)) return false;
+      if (filters.window === 'days-8-15' && (daysRemaining < 8 || daysRemaining > 15)) return false;
+      if (filters.window === 'days-16-30' && (daysRemaining < 16 || daysRemaining > 30)) return false;
+      if (search && ![record.name, record.phone, record.note]
+        .some((value) => String(value || '').toLowerCase().includes(search))) return false;
+      return true;
+    });
+    result.sort((first, second) => {
+      if (filters.sort === 'deleted-oldest' || filters.sort === 'expires-soonest') {
+        return new Date(first.deletedAt) - new Date(second.deletedAt);
+      }
+      if (filters.sort === 'amount-high') return Number(second.amount) - Number(first.amount);
+      if (filters.sort === 'amount-low') return Number(first.amount) - Number(second.amount);
+      return new Date(second.deletedAt) - new Date(first.deletedAt);
+    });
+    return result;
+  }, [records, filters]);
+  const pagination = usePaginatedList(filteredRecords, {
+    pageSize: PAGE_SIZE,
+    hasMore: remoteMode && hasMore,
+    loading,
+    onLoadMore: () => onLoadMore(filters, cursor),
+    resetKey: JSON.stringify(filters),
+  });
+  const visibleRecords = pagination.items;
+  const visibleCountLabel = remoteMode
+    ? `${pagination.totalCount} of ${totalCount} ${totalCount === 1 ? 'record' : 'records'}`
+    : `${pagination.totalCount} ${pagination.totalCount === 1 ? 'record' : 'records'}`;
+  const refresh = () => {
+    pagination.reset();
+    return onRefresh(filters);
+  };
+  const runRestore = async (record) => {
+    setActionError('');
+    try {
+      await onRestore(record);
+    } catch (restoreError) {
+      setActionError(restoreError.message);
+    }
+  };
+  const requestPermanentDelete = (record) => onRequestConfirm({
+    title: 'Delete this record forever?',
+    message: `${record.name || 'This transaction'} will be permanently removed and cannot be restored.`,
+    confirmLabel: 'Delete forever',
+    onConfirm: async () => {
+      setActionError('');
+      try {
+        await onPermanentlyDelete(record);
+      } catch (deleteError) {
+        setActionError(deleteError.message);
+      }
+    },
+  });
+  return <>
+    <div className="page-title trash-page-title"><div><span>30-day recovery window</span><h1>Bin / Trash</h1></div></div>
+    <div className="filter-panel trash-filter-panel">
+      <label className="search-field">
+        <Search size={17} aria-hidden="true" />
+        <input className="search-input" value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} placeholder="Search name, mobile, or note…" aria-label="Search Bin" />
+        {filters.search && <button type="button" className="search-clear" onClick={() => updateFilter('search', '')} aria-label="Clear Bin search"><X size={18} /></button>}
+      </label>
+      <div className="filter-grid trash-filter-grid">
+        <div className="filter-control"><SciFiSelect label="Original type" emptyLabel="Original type" value={filters.type} onChange={(value) => updateFilter('type', value)} options={[
+          { value: '', label: 'All' }, { value: 'income', label: 'Earnings' }, { value: 'expenditure', label: 'Expenditure' }, { value: 'collect', label: 'To Collect' }, { value: 'pay', label: 'To Pay' },
+        ]} /></div>
+        <div className="filter-control"><SciFiSelect label="Payment mode" emptyLabel="Payment mode" value={filters.paymentMode} onChange={(value) => updateFilter('paymentMode', value)} options={[
+          { value: '', label: 'All' }, { value: 'UPI', label: 'UPI' }, { value: 'Cash', label: 'Cash' }, { value: 'Cheque', label: 'Cheque' },
+        ]} /></div>
+        <div className="filter-control"><DatePicker displayPrefix="From" label="Deleted from date" value={filters.deletedFrom} max={filters.deletedTo || undefined} onChange={(value) => updateFilter('deletedFrom', value)} /></div>
+        <div className="filter-control"><DatePicker displayPrefix="To" label="Deleted to date" value={filters.deletedTo} min={filters.deletedFrom || undefined} onChange={(value) => updateFilter('deletedTo', value)} /></div>
+        <div className="filter-control"><SciFiSelect label="Expiry window" emptyLabel="Expiry window" value={filters.window} onChange={(value) => updateFilter('window', value)} options={[
+          { value: '', label: 'All' }, { value: 'expiring-soon', label: 'Expiring Soon (≤ 7 days)' }, { value: 'days-8-15', label: '8–15 days left' }, { value: 'days-16-30', label: '16–30 days left' },
+        ]} /></div>
+        <div className="filter-control"><SciFiSelect label="Trash sort" displayPrefix="↑↓" value={filters.sort} onChange={(value) => updateFilter('sort', value)} options={[
+          { value: 'deleted-newest', label: 'Newest Deleted' }, { value: 'deleted-oldest', label: 'Oldest Deleted' }, { value: 'expires-soonest', label: 'Expiring Soonest' }, { value: 'amount-high', label: 'Amount: High → Low' }, { value: 'amount-low', label: 'Amount: Low → High' },
+        ]} /></div>
+      </div>
+      <div className="filter-actions">
+        <button type="button" className="reset-filters" onClick={resetFilters}><RotateCcw size={14} />Reset filters</button>
+        <RecordRefreshButton refreshing={loading} onRefresh={refresh} />
+      </div>
+    </div>
+    {(error || actionError) && <p className="form-error trash-error" role="alert">{actionError || error}</p>}
+    <div className="feed-heading trash-feed-heading">
+      <div><span>Deleted records</span><h1>Bin contents</h1></div>
+      <b>{visibleCountLabel}</b>
+    </div>
+    {visibleRecords.length ? <div className="trash-bin-list">
+      {visibleRecords.map((record) => {
+        const remainingDays = getTrashDaysRemaining(record);
+        const expiryDate = new Date(getTrashExpiry(record)).toLocaleDateString();
+        return <article className="trash-bin-row" key={record.id} style={{ '--module': MODULES[record.type]?.color || '#38BDF8' }}>
+          <div className="trash-bin-copy">
+            <b>{record.name || 'Unnamed'}</b>
+            <span>{MODULES[record.type]?.short || record.type} · {rupees(record.amount)} · {record.paymentMode || 'No mode'}</span>
+            <small>{record.phone || 'No mobile'} · Deleted {record.deletedAt ? new Date(record.deletedAt).toLocaleDateString() : 'recently'} · Expires {expiryDate}</small>
+          </div>
+          <span className="trash-expiry-badge">Auto-deletes in {remainingDays}d</span>
+          <div className="trash-bin-actions">
+            <button type="button" className="trash-restore-button" onClick={() => runRestore(record)}>Restore</button>
+            <button type="button" className="trash-delete-button" onClick={() => requestPermanentDelete(record)}>Delete Forever</button>
+          </div>
+        </article>;
+      })}
+    </div> : <div className="empty-state"><div className="empty-orb" aria-hidden="true"><Trash2 size={22} /></div><h3>No matching records in Bin</h3><p>Deleted transactions remain recoverable for 30 days.</p></div>}
+    <PaginationFooter
+      visibleCount={pagination.visibleCount}
+      totalCount={remoteMode && hasMore ? null : pagination.totalCount}
+      hasMore={pagination.canLoadMore}
+      loading={loading}
+      onLoadMore={pagination.loadMore}
+      pageSize={PAGE_SIZE}
+    />
   </>;
 }
 
@@ -1973,6 +2403,10 @@ function AccountPage({
   onExportJson,
   onImportBackup,
   onOpenTrash,
+  onLoadMoreTrash,
+  trashCursor,
+  trashHasMore,
+  trashTotalCount,
   trashLoading,
   trashError,
   onRestoreDeleted,
@@ -2013,7 +2447,17 @@ function AccountPage({
   const [pinConfirm, setPinConfirm] = useState('');
   const pendingCollect = remoteMode ? Number(remoteStats?.pendingCounts?.collect || 0) : records.filter((record) => record.type === 'collect' && record.status === 'pending').length;
   const pendingPay = remoteMode ? Number(remoteStats?.pendingCounts?.pay || 0) : records.filter((record) => record.type === 'pay' && record.status === 'pending').length;
-  const deletedVisible = deletedRecords.filter((record) => !record.deletedAt || Date.now() - new Date(record.deletedAt).getTime() <= 30 * 86400000);
+  const deletedVisible = useMemo(
+    () => deletedRecords.filter((record) => getTrashExpiry(record) > Date.now()),
+    [deletedRecords]
+  );
+  const deletedPagination = usePaginatedList(deletedVisible, {
+    pageSize: PAGE_SIZE,
+    hasMore: remoteMode && trashHasMore,
+    loading: trashLoading,
+    onLoadMore: () => onLoadMoreTrash({}, trashCursor),
+    resetKey: remoteMode,
+  });
   const reconcileLedger = records.reduce((sum, record) => {
     let total = 0;
     if (record.paymentMode === reconcileMode) {
@@ -2287,7 +2731,7 @@ function AccountPage({
       <section className="hub-section">
         <div className="hub-section-head"><div><span>LEDGER PULSE</span><h2>Quick stats</h2></div></div>
         <div className="hub-stat-grid">
-          <article><span>Active records</span><b>{remoteMode ? Number(remoteStats?.totalCount ?? records.length) : records.filter((record) => record.status !== 'deleted').length}</b><small>{remoteMode ? 'cloud ledger' : 'browser ledger'}</small></article>
+          <article><span>Active records</span><b>{remoteMode ? Number(remoteStats?.totalCount ?? records.length) : records.filter((record) => record.status !== 'deleted' && !record.deletedAt).length}</b><small>{remoteMode ? 'cloud ledger' : 'browser ledger'}</small></article>
           <article><span>To collect</span><b>{pendingCollect}</b><small>open balances</small></article>
           <article><span>To pay</span><b>{pendingPay}</b><small>open balances</small></article>
           <article><span>Last sync</span><b>{remoteMode ? lastSync ? new Date(lastSync).toLocaleTimeString() : 'Ready' : 'Not synced'}</b><small>{remoteMode ? 'cloud session' : 'browser backup'}</small></article>
@@ -2305,10 +2749,20 @@ function AccountPage({
         {backupPreview && <div className="backup-preview"><b>Backup preview</b><span>{backupPreview.records.length} records · {(backupPreview.reminders || []).length} reminders</span><div><button className="hub-action" onClick={() => setBackupPreview(null)}>Cancel</button><button className="hub-action danger-action" disabled={remoteMode} onClick={() => runHubAction(() => { onImportBackup(backupPreview); setBackupPreview(null); })}>Merge into this device</button></div></div>}
       </section>
       <section className="hub-section">
-        <div className="hub-section-head"><div><span>RECOVERY WINDOW</span><h2>Recently deleted</h2></div><button className="hub-action compact-action" disabled={trashLoading} onClick={() => runHubAction(onOpenTrash)}>{trashLoading ? 'Loading…' : 'Refresh trash'}</button></div>
+        <div className="hub-section-head"><div><span>RECOVERY WINDOW</span><h2>Recently deleted</h2></div><button className="hub-action compact-action" disabled={trashLoading} onClick={() => { deletedPagination.reset(); return runHubAction(onOpenTrash); }}>{trashLoading ? 'Loading…' : 'Refresh trash'}</button></div>
         <p className="hub-description">Restore deleted records within 30 days, or permanently remove them.</p>
         {trashError && <p className="form-error" role="alert">{trashError}</p>}
-        {deletedVisible.length ? <div className="trash-list">{deletedVisible.map((record) => <article key={record.id}><div><b>{record.name}</b><span>{MODULES[record.type]?.short} · {rupees(record.amount)} · {record.deletedAt ? new Date(record.deletedAt).toLocaleDateString() : 'Recently deleted'}</span></div><button className="hub-action compact-action" onClick={() => runHubAction(() => onRestoreDeleted(record))}>Restore</button><button className="hub-action compact-action danger-action" onClick={() => onRequestConfirm({ title: 'Permanently delete this record?', message: 'This record will be removed immediately and cannot be restored.', confirmLabel: 'Permanently delete', onConfirm: () => runHubAction(() => onPermanentlyDelete(record)) })}>Delete</button></article>)}</div> : <p className="hub-empty">No recently deleted records are available.</p>}
+        {deletedPagination.totalCount || (remoteMode && trashHasMore) ? <>
+          {deletedPagination.totalCount ? <div className="trash-list">{deletedPagination.items.map((record) => <article key={record.id}><div><b>{record.name}</b><span>{MODULES[record.type]?.short} · {rupees(record.amount)} · {record.deletedAt ? new Date(record.deletedAt).toLocaleDateString() : 'Recently deleted'}</span></div><button className="hub-action compact-action" onClick={() => runHubAction(() => onRestoreDeleted(record))}>Restore</button><button className="hub-action compact-action danger-action" onClick={() => onRequestConfirm({ title: 'Permanently delete this record?', message: 'This record will be removed immediately and cannot be restored.', confirmLabel: 'Permanently delete', onConfirm: () => runHubAction(() => onPermanentlyDelete(record)) })}>Delete</button></article>)}</div> : <p className="hub-empty">No available records in this batch; load more to continue.</p>}
+          <PaginationFooter
+            visibleCount={deletedPagination.visibleCount}
+            totalCount={remoteMode && trashHasMore ? null : remoteMode ? trashTotalCount : deletedPagination.totalCount}
+            hasMore={deletedPagination.canLoadMore}
+            loading={trashLoading}
+            onLoadMore={deletedPagination.loadMore}
+            pageSize={PAGE_SIZE}
+          />
+        </> : <p className="hub-empty">No recently deleted records are available.</p>}
       </section>
       <section className="hub-section">
         <div className="hub-section-head"><div><span>REALITY CHECK</span><h2>Balance reconciliation</h2></div></div>

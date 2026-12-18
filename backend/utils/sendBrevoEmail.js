@@ -1,6 +1,6 @@
 const BREVO_EMAIL_ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
 
-const sendBrevoEmail = async ({ to, subject, text, html, replyTo, attachments, senderName = 'SalonFlow' }) => {
+const sendBrevoEmail = async ({ to, subject, text, html, replyTo, attachments, senderName = 'PaisaFlow' }) => {
   const { BREVO_API_KEY, EMAIL_FROM } = process.env;
   if (!BREVO_API_KEY || !EMAIL_FROM) {
     throw new Error('Brevo email is not configured. Set BREVO_API_KEY and a verified EMAIL_FROM address.');

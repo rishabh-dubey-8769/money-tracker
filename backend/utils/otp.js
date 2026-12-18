@@ -1,7 +1,5 @@
 const crypto = require('crypto');
-const twilio = require('twilio');
 const Otp = require('../models/otp');
-const { buildOtpEmail } = require('./emailTemplates');
 const sendBrevoEmail = require('./sendBrevoEmail');
 
 const createOtp = () => crypto.randomInt(100000, 1000000).toString();
@@ -9,25 +7,7 @@ const hashOtp = (code) =>
   crypto.createHmac('sha256', process.env.OTP_SECRET || process.env.JWT_SECRET).update(code).digest('hex');
 const hashVerificationToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
-const sendSms = async (phone, code) => {
-  const { TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER } = process.env;
-  if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !TWILIO_FROM_NUMBER) {
-    throw new Error('SMS OTP is not configured. Set the Twilio credentials in the backend environment.');
-  }
-  const client = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
-  await client.messages.create({
-    body: `Your SalonFlow verification code is ${code}. It expires in 5 minutes. Never share it.`,
-    from: TWILIO_FROM_NUMBER,
-    to: phone,
-  });
-};
-
-const deliverOtp = async (contact, code, purpose, emailBuilder, senderName) => {
-  if (contact.includes('@')) return sendEmail(contact, code, purpose, emailBuilder, senderName);
-  return sendSms(contact, code);
-};
-
-const sendEmail = async (email, code, purpose, emailBuilder = buildOtpEmail, senderName = 'SalonFlow') => {
+const sendEmail = async (email, code, purpose, emailBuilder, senderName) => {
   const emailContent = emailBuilder({ code, purpose });
   await sendBrevoEmail({
     to: email,
@@ -36,7 +16,9 @@ const sendEmail = async (email, code, purpose, emailBuilder = buildOtpEmail, sen
   });
 };
 
-const issueOtp = async (contact, purpose, emailBuilder = buildOtpEmail, senderName = 'SalonFlow') => {
+const issueOtp = async (contact, purpose, emailBuilder, senderName = 'PaisaFlow') => {
+  if (typeof contact !== 'string' || !contact.includes('@')) throw new TypeError('Email OTP requires a valid email address.');
+  if (typeof emailBuilder !== 'function') throw new TypeError('An OTP email template is required.');
   const now = new Date();
   const existing = await Otp.findOne({ contact, purpose });
   if (existing && now.getTime() - existing.sentAt.getTime() < 60_000) {
@@ -56,7 +38,7 @@ const issueOtp = async (contact, purpose, emailBuilder = buildOtpEmail, senderNa
     { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
   );
   try {
-    await deliverOtp(contact, code, purpose, emailBuilder, senderName);
+    await sendEmail(contact, code, purpose, emailBuilder, senderName);
   } catch (error) {
     await Otp.deleteOne({ contact, purpose, codeHash });
     throw error;

@@ -44,6 +44,9 @@ const serialize = (item) => ({
     note: settlement.note,
   })),
   deletedAt: item.deletedAt || null,
+  expiresAt: item.expiresAt || (item.deletedAt
+    ? new Date(new Date(item.deletedAt).getTime() + 30 * 86400000)
+    : null),
   createdAt: item.createdAt,
   updatedAt: item.updatedAt,
 });
@@ -61,7 +64,8 @@ const listTransactions = async (req, res, next) => {
     if (req.query.paymentMode && !MODES.has(req.query.paymentMode)) return sendError(res, 400, 'Invalid payment mode.');
     if (req.query.sort && !['amount_asc', 'amount_desc', 'date_asc', 'name_asc'].includes(req.query.sort)) return sendError(res, 400, 'Invalid sort order.');
     if (req.query.type && TYPES.has(req.query.type)) query.type = req.query.type;
-    if (['pending', 'settled', 'completed'].includes(req.query.status)) query.status = req.query.status;
+    if (req.query.status === 'settled') query.status = { $in: ['settled', 'completed'] };
+    else if (['pending', 'completed'].includes(req.query.status)) query.status = req.query.status;
     if (MODES.has(req.query.paymentMode)) query.paymentMode = req.query.paymentMode;
     if (req.query.from && datePattern.test(req.query.from)) query.date = { ...query.date, $gte: req.query.from };
     if (req.query.to && datePattern.test(req.query.to)) query.date = { ...query.date, $lte: req.query.to };
@@ -239,9 +243,10 @@ const settleTransaction = async (req, res, next) => {
 const deleteTransaction = async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
+    const deletedAt = new Date();
     const deleted = await Transaction.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id, deletedAt: null },
-      { deletedAt: new Date() },
+      { deletedAt, expiresAt: new Date(deletedAt.getTime() + 30 * 86400000) },
       { new: true }
     );
     if (!deleted) return sendError(res, 404, 'Transaction not found.');
@@ -253,8 +258,8 @@ const restoreTransaction = async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
     const restored = await Transaction.findOneAndUpdate(
-      { _id: req.params.id, userId: req.user._id, deletedAt: { $gte: new Date(Date.now() - 30 * 86400000) } },
-      { deletedAt: null },
+      { _id: req.params.id, userId: req.user._id, deletedAt: { $gt: new Date(Date.now() - 30 * 86400000) } },
+      { deletedAt: null, expiresAt: null },
       { new: true }
     );
     if (!restored) return sendError(res, 404, 'Transaction is no longer available to restore.');
@@ -264,14 +269,100 @@ const restoreTransaction = async (req, res, next) => {
 
 const listTrash = async (req, res, next) => {
   try {
-    const recoveryStart = new Date(Date.now() - 30 * 86400000);
-    const records = await Transaction.find({
-      userId: req.user._id,
-      deletedAt: { $gte: recoveryStart },
-    }).sort({ deletedAt: -1 }).limit(100).lean();
+    const now = Date.now();
+    const day = 86400000;
+    const deletedAt = { $gt: new Date(now - 30 * day) };
+    const query = { userId: req.user._id, deletedAt };
+    const andConditions = [];
+    const from = req.query.deletedFrom ? String(req.query.deletedFrom) : '';
+    const to = req.query.deletedTo ? String(req.query.deletedTo) : '';
+    if ((from && !isValidDate(from)) || (to && !isValidDate(to))) {
+      return sendError(res, 400, 'Deleted date filters must be valid ISO dates.');
+    }
+    if (from && to && from > to) return sendError(res, 400, 'Deleted date range is invalid.');
+    if (from) andConditions.push({ deletedAt: { $gte: new Date(`${from}T00:00:00.000Z`) } });
+    if (to) andConditions.push({ deletedAt: { $lte: new Date(`${to}T23:59:59.999Z`) } });
+    if (req.query.type && !TYPES.has(req.query.type)) return sendError(res, 400, 'Invalid transaction type.');
+    if (req.query.paymentMode && !MODES.has(req.query.paymentMode)) return sendError(res, 400, 'Invalid payment mode.');
+    if (req.query.window && !['expiring-soon', 'days-8-15', 'days-16-30'].includes(req.query.window)) {
+      return sendError(res, 400, 'Invalid expiry window.');
+    }
+    const sortKey = String(req.query.sort || 'deleted-newest');
+    const allowedSorts = new Set(['deleted-newest', 'deleted-oldest', 'expires-soonest', 'amount-high', 'amount-low']);
+    if (!allowedSorts.has(sortKey)) return sendError(res, 400, 'Invalid trash sort order.');
+    if (req.query.type) query.type = req.query.type;
+    if (req.query.paymentMode) query.paymentMode = req.query.paymentMode;
+    if (req.query.search) {
+      const search = String(req.query.search).trim().slice(0, 100);
+      if (search) {
+        const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        query.$or = [
+          { name: { $regex: escaped, $options: 'i' } },
+          { phone: { $regex: escaped, $options: 'i' } },
+          { note: { $regex: escaped, $options: 'i' } },
+        ];
+      }
+    }
+    if (req.query.window === 'expiring-soon') {
+      andConditions.push({ deletedAt: { $lte: new Date(now - 23 * day) } });
+    } else if (req.query.window === 'days-8-15') {
+      andConditions.push({ deletedAt: { $gt: new Date(now - 23 * day), $lte: new Date(now - 15 * day) } });
+    } else if (req.query.window === 'days-16-30') {
+      andConditions.push({ deletedAt: { $gt: new Date(now - 15 * day), $lte: new Date(now) } });
+    }
+    const limit = req.query.limit
+      ? Math.min(40, Math.max(1, Number(req.query.limit) || 40))
+      : 100;
+    const countQuery = { ...query, deletedAt: { ...deletedAt } };
+    if (andConditions.length) countQuery.$and = [...andConditions];
+    const sort = sortKey === 'deleted-oldest' || sortKey === 'expires-soonest'
+      ? { deletedAt: 1, _id: 1 }
+      : sortKey === 'amount-high'
+        ? { amountPaise: -1, _id: -1 }
+        : sortKey === 'amount-low'
+          ? { amountPaise: 1, _id: 1 }
+          : { deletedAt: -1, _id: -1 };
+    if (req.query.cursor) {
+      let cursor;
+      try { cursor = JSON.parse(Buffer.from(String(req.query.cursor), 'base64url').toString()); } catch {
+        return sendError(res, 400, 'Invalid trash page cursor.');
+      }
+      if (!mongoose.isValidObjectId(cursor.id)) return sendError(res, 400, 'Invalid trash page cursor.');
+      const operator = sortKey === 'amount-high' || sortKey === 'deleted-newest' ? '$lt' : '$gt';
+      if (sortKey === 'amount-high' || sortKey === 'amount-low') {
+        if (!Number.isSafeInteger(cursor.amountPaise)) return sendError(res, 400, 'Invalid trash page cursor.');
+        andConditions.push({ $or: [
+          { amountPaise: { [operator]: cursor.amountPaise } },
+          { amountPaise: cursor.amountPaise, _id: { [operator]: cursor.id } },
+        ] });
+      } else {
+        const cursorDeletedAt = new Date(cursor.deletedAt);
+        if (!Number.isFinite(cursorDeletedAt.getTime())) return sendError(res, 400, 'Invalid trash page cursor.');
+        andConditions.push({ $or: [
+          { deletedAt: { [operator]: cursorDeletedAt } },
+          { deletedAt: cursorDeletedAt, _id: { [operator]: cursor.id } },
+        ] });
+      }
+    }
+    if (andConditions.length) query.$and = andConditions;
+    const [rows, totalCount] = await Promise.all([
+      Transaction.find(query).sort(sort).limit(limit + 1).lean(),
+      Transaction.countDocuments(countQuery),
+    ]);
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const last = pageRows[pageRows.length - 1];
+    const cursorValue = sortKey === 'amount-high' || sortKey === 'amount-low'
+      ? { amountPaise: last?.amountPaise, id: last && String(last._id) }
+      : { deletedAt: last?.deletedAt, id: last && String(last._id) };
+    const nextCursor = hasMore && last
+      ? Buffer.from(JSON.stringify(cursorValue)).toString('base64url')
+      : null;
     res.json({
       success: true,
-      records: records.map((row) => serialize({ ...row, settlements: row.settlements || [] })),
+      records: pageRows.map((row) => serialize({ ...row, settlements: row.settlements || [] })),
+      totalCount,
+      nextCursor,
     });
   } catch (error) { next(error); }
 };

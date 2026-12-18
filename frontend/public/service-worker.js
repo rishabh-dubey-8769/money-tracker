@@ -17,7 +17,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys
-        .filter((key) => (key.startsWith('salonflow-') || key.startsWith('paisaflow-')) && ![SHELL_CACHE, STATIC_CACHE].includes(key))
+        .filter((key) => key.startsWith('paisaflow-') && ![SHELL_CACHE, STATIC_CACHE].includes(key))
         .map((key) => caches.delete(key))))
       .then(() => self.clients.claim())
   );

@@ -492,3 +492,45 @@ body { scrollbar-width:thin; scrollbar-color:rgba(152,135,190,.48) #090412; }
 .record-refresh:disabled { opacity:.65; }
 .animate-spin { animation:spin .85s linear infinite; }
 .ledger-record-count { justify-content:flex-end; margin:-5px 2px 7px; }
+
+.history-page-title { gap:8px; }
+.history-page-actions { display:flex; align-items:center; gap:7px; flex:none; }
+.history-page-actions .icon-button { width:34px; height:34px; }
+.history-page-actions .bin-entry-button { height:34px; display:flex; align-items:center; gap:6px; padding:0 8px; border:1px solid rgba(251,113,133,.35); border-radius:10px; color:#ffd0d8; background:rgba(70,20,48,.5); }
+.history-page-actions .bin-entry-button span { color:inherit; font-size:10px; letter-spacing:0; text-transform:none; }
+.bin-entry-button b { min-width:19px; height:19px; display:grid; place-items:center; padding:0 4px; border-radius:999px; color:#fff; background:#e84978; font-size:9px; }
+.trash-page-title { margin:8px 0; }
+.trash-filter-panel .filter-actions { justify-content:space-between; }
+.trash-filter-panel .filter-actions .record-refresh { margin-left:auto; }
+.trash-feed-heading { margin-top:7px; }
+.trash-error { overflow-wrap:anywhere; }
+.trash-bin-list { display:grid; gap:8px; }
+.trash-bin-row { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:10px; min-width:0; padding:10px; border:1px solid color-mix(in srgb,var(--module) 28%,rgba(195,167,255,.14)); border-radius:14px; background:linear-gradient(110deg,color-mix(in srgb,var(--module) 8%,rgba(16,12,36,.94)),rgba(8,12,29,.96)); }
+.trash-bin-copy { display:grid; min-width:0; gap:4px; }
+.trash-bin-copy b { overflow:hidden; color:#f8f6ff; font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+.trash-bin-copy span,.trash-bin-copy small { overflow-wrap:anywhere; color:#b8b2ca; font-size:10px; }
+.trash-bin-copy small { color:#8d88a3; }
+.trash-expiry-badge { justify-self:start; padding:5px 7px; border:1px solid rgba(251,191,36,.28); border-radius:999px; color:#fcd34d; background:rgba(120,76,10,.16); font-size:9px; font-weight:800; white-space:nowrap; }
+.trash-bin-actions { display:flex; align-items:center; gap:6px; }
+.trash-bin-actions button { min-height:32px; padding:0 9px; border:1px solid rgba(103,217,251,.25); border-radius:9px; color:#c6f7ff; background:rgba(10,25,42,.8); font-size:10px; font-weight:800; white-space:nowrap; }
+.trash-bin-actions .trash-delete-button { border-color:rgba(251,113,133,.34); color:#fecdd3; background:rgba(78,20,38,.44); }
+@media (max-width:699px) {
+  .trash-filter-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .trash-bin-row { grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+  .trash-bin-actions { grid-column:1/-1; }
+}
+@media (max-width:430px) {
+  .history-page-actions { gap:5px; }
+  .history-page-actions .bin-entry-button { gap:4px; padding:0 6px; }
+  .trash-bin-row { grid-template-columns:minmax(0,1fr); }
+  .trash-expiry-badge { justify-self:start; }
+  .trash-bin-actions { width:100%; }
+  .trash-bin-actions button { flex:1; }
+}
+.pagination-footer { display:flex; align-items:center; justify-content:space-between; gap:9px; margin:9px 0 14px; color:#8d99b2; font-size:10px; }
+.pagination-footer .pagination-load-more { width:auto; min-width:118px; min-height:36px; height:auto; display:flex; align-items:center; justify-content:center; gap:6px; margin:0; padding:7px 12px; font-size:10px; font-weight:800; }
+.pagination-footer .pagination-load-more:disabled { opacity:.62; }
+@media (max-width:430px) {
+  .pagination-footer { gap:6px; font-size:9px; }
+  .pagination-footer .pagination-load-more { min-width:108px; padding:7px 9px; font-size:9px; }
+}

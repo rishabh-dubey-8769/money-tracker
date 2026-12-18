@@ -1,7 +1,6 @@
 const User = require('../models/user');
 const { issueOtp, verifyOtp, consumeVerifiedOtp } = require('../utils/otp');
 const { hashPassword } = require('../utils/password');
-const { createAccount } = require('../utils/accountUid');
 const { generateToken, cookieOptions } = require('../utils/generateToken');
 const { loginUser, me, logout } = require('./authController');
 
@@ -99,7 +98,7 @@ const register = async (req, res, next) => {
     if (!(await consumeVerifiedOtp(normalized, 'register', verificationToken))) {
       return sendError(res, 400, 'Verify your email before creating the account.');
     }
-    const user = await createAccount({
+    const user = await User.create({
       name: trimmedName,
       email: normalized,
       passwordHash: await hashPassword(password),

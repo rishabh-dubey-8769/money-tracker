@@ -6,15 +6,9 @@
   "main": "trackerServer.js",
   "scripts": {
     "start": "node trackerServer.js",
-    "start:salon": "node server.js",
     "start:tracker": "node trackerServer.js",
     "dev": "node --watch trackerServer.js",
-    "dev:salon": "node --watch server.js",
     "dev:tracker": "node --watch trackerServer.js",
-    "dev:worker": "wrangler dev",
-    "deploy:worker:test": "wrangler deploy",
-    "dry-run:worker": "wrangler deploy --dry-run",
-    "create-admin": "node scripts/createAdmin.js",
     "test": "node --test"
   },
   "type": "commonjs",
@@ -24,15 +18,9 @@
     "cors": "^2.8.5",
     "dotenv": "^18.0.9",
     "express": "^5.3.0",
-    "express-rate-limit": "^8.0.1",
+    "express-rate-limit": "^8.7.6",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^8.9.5",
-    "razorpay": "^2.9.6",
-    "twilio": "^5.4.0",
-    "web-push": "^4.0.0"
-  },
-  "devDependencies": {
-    "wrangler": "^4.169.0"
+    "mongoose": "^8.9.5"
   }
 }

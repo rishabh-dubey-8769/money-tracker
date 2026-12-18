@@ -26,11 +26,13 @@ const transactionSchema = new mongoose.Schema({
   note: { type: String, trim: true, maxlength: 1000, default: '' },
   settlements: { type: [settlementSchema], default: [] },
   deletedAt: { type: Date, default: null },
+  expiresAt: { type: Date, default: null },
 }, { timestamps: true, versionKey: false });
 
 transactionSchema.index({ userId: 1, idempotencyKey: 1 }, { unique: true });
 transactionSchema.index({ userId: 1, date: -1, createdAt: -1, _id: -1 });
 transactionSchema.index({ userId: 1, type: 1, status: 1, date: -1 });
 transactionSchema.index({ userId: 1, phoneKey: 1 });
+transactionSchema.index({ deletedAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 module.exports = mongoose.models?.Transaction || mongoose.model('Transaction', transactionSchema);

@@ -74,3 +74,35 @@ test('transaction listing applies payment mode and stable case-insensitive name 
     { name: 'Alice', _id: { $gt: cursorId } },
   ]);
 });
+
+test('settled transaction filter includes completed income records', async () => {
+  const originals = {
+    find: Transaction.find,
+    aggregate: Transaction.aggregate,
+    countDocuments: Transaction.countDocuments,
+  };
+  let filter;
+  Transaction.find = (query) => {
+    filter = query;
+    return {
+      sort() { return this; },
+      limit() { return this; },
+      lean: async () => [],
+    };
+  };
+  Transaction.aggregate = async () => [];
+  Transaction.countDocuments = async () => 0;
+  const response = {
+    statusCode: 200,
+    status(value) { this.statusCode = value; return this; },
+    json(value) { this.body = value; return this; },
+  };
+  try {
+    await listTransactions({ user: { _id: '507f1f77bcf86cd799439011' }, query: { status: 'settled' } }, response, (error) => { throw error; });
+    assert.deepEqual(filter.status, { $in: ['settled', 'completed'] });
+  } finally {
+    Transaction.find = originals.find;
+    Transaction.aggregate = originals.aggregate;
+    Transaction.countDocuments = originals.countDocuments;
+  }
+});

@@ -1,11 +1,5 @@
-const expressRateLimit = require('express-rate-limit');
-const WorkerRateLimitStore = require('./workerRateLimitStore');
+const { rateLimit: expressRateLimit } = require('express-rate-limit');
 
-const rateLimit = (options) => expressRateLimit({
-  ...options,
-  ...(process.env.CLOUDFLARE_WORKER === 'true'
-    ? { store: new WorkerRateLimitStore() }
-    : {}),
-});
+const rateLimit = (options) => expressRateLimit(options);
 
 module.exports = rateLimit;

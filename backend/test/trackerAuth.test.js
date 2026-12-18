@@ -312,6 +312,7 @@ test('tracker sign-in email changes only after consuming an OTP verified for the
 
 test('tracker trash listing is scoped to the signed-in account and recovery window', async () => {
   const originalFind = Transaction.find;
+  const originalCountDocuments = Transaction.countDocuments;
   let query;
   const deletedAt = new Date();
   const row = {
@@ -337,15 +338,17 @@ test('tracker trash listing is scoped to the signed-in account and recovery wind
       lean: async () => [row],
     };
   };
+  Transaction.countDocuments = async () => 1;
   try {
     const response = createResponse();
-    await listTrash({ user: { _id: 'account-id' } }, response, (error) => { throw error; });
+    await listTrash({ user: { _id: 'account-id' }, query: {} }, response, (error) => { throw error; });
     assert.equal(query.userId, 'account-id');
-    assert.ok(query.deletedAt.$gte instanceof Date);
+    assert.ok(query.deletedAt.$gt instanceof Date);
     assert.equal(response.body.records[0].name, 'Deleted income');
     assert.equal(response.body.records[0].amount, 12);
   } finally {
     Transaction.find = originalFind;
+    Transaction.countDocuments = originalCountDocuments;
   }
 });
 
