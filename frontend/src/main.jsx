@@ -11,7 +11,14 @@ class ErrorBoundary extends React.Component {
   }
 
   componentDidCatch(error, info) {
-    console.error('The tracker UI encountered an unexpected error.', error, info);
+    if (import.meta.env.DEV) {
+      console.error('The tracker UI encountered an unexpected error.', {
+        error,
+        message: error?.message,
+        stack: error?.stack,
+        componentStack: info?.componentStack,
+      });
+    }
   }
 
   render() {
