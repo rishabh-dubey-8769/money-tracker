@@ -14,6 +14,8 @@ const {
   verifyEmailChangeOtp,
   changeEmail,
   me,
+  getSession,
+  refreshSession,
   logout,
 } = require('./controllers/trackerAuthController');
 const { protect } = require('./middleware/authMiddleware');
@@ -53,22 +55,41 @@ const loginLimiter = rateLimit({
   standardHeaders: 'draft-8',
   legacyHeaders: false,
 });
-const otpLimiter = rateLimit({
+const authFlowLimiter = (message) => rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 5,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
+  handler(req, res) {
+    const resetTime = req.rateLimit?.resetTime;
+    const retryAfter = resetTime
+      ? Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
+      : 15 * 60;
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(429).json({
+      success: false,
+      code: 'RATE_LIMITED',
+      message: `${message} Try again in ${Math.ceil(retryAfter / 60)} minute(s).`,
+    });
+  },
 });
+const otpSendLimiter = authFlowLimiter('Too many verification code requests.');
+const otpVerifyLimiter = authFlowLimiter('Too many verification code attempts.');
+const registerLimiter = authFlowLimiter('Too many account creation attempts.');
+const passwordResetLimiter = authFlowLimiter('Too many password reset attempts.');
+const emailChangeLimiter = authFlowLimiter('Too many email change attempts.');
 app.post('/api/auth/login', loginLimiter, login);
-app.post('/api/auth/send-otp', otpLimiter, sendOtp);
-app.post('/api/auth/verify-otp', otpLimiter, verifyEmailOtp);
-app.post('/api/auth/register', otpLimiter, register);
-app.post('/api/auth/reset-password', otpLimiter, resetPassword);
+app.post('/api/auth/send-otp', otpSendLimiter, sendOtp);
+app.post('/api/auth/verify-otp', otpVerifyLimiter, verifyEmailOtp);
+app.post('/api/auth/register', registerLimiter, register);
+app.post('/api/auth/reset-password', passwordResetLimiter, resetPassword);
 app.patch('/api/auth/profile', protect, updateProfile);
-app.post('/api/auth/change-email/send-otp', otpLimiter, protect, sendEmailChangeOtp);
-app.post('/api/auth/change-email/verify-otp', otpLimiter, protect, verifyEmailChangeOtp);
-app.post('/api/auth/change-email', otpLimiter, protect, changeEmail);
+app.post('/api/auth/change-email/send-otp', emailChangeLimiter, protect, sendEmailChangeOtp);
+app.post('/api/auth/change-email/verify-otp', emailChangeLimiter, protect, verifyEmailChangeOtp);
+app.post('/api/auth/change-email', emailChangeLimiter, protect, changeEmail);
 app.get('/api/auth/me', protect, me);
+app.get('/api/auth/session', getSession);
+app.post('/api/auth/refresh', refreshSession);
 app.post('/api/auth/logout', logout);
 app.use('/api/transactions', rateLimit({
   windowMs: 15 * 60 * 1000,

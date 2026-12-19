@@ -3,6 +3,8 @@ require('dotenv').config({ quiet: true });
 const mongoose = require('mongoose');
 const app = require('./trackerApp');
 const Transaction = require('./models/transaction');
+const TransactionSyncEvent = require('./models/transactionSyncEvent');
+const { startTransactionSyncRelay, stopTransactionSyncRelay } = require('./utils/transactionSync');
 const bootstrapTrackerUser = require('./scripts/bootstrapTrackerUser');
 
 const start = async () => {
@@ -32,7 +34,8 @@ const start = async () => {
     });
 
     startupStep = 'transaction index setup';
-    await Transaction.createIndexes();
+    await Promise.all([Transaction.createIndexes(), TransactionSyncEvent.createIndexes()]);
+    startTransactionSyncRelay();
 
     startupStep = 'optional account setup';
     await bootstrapTrackerUser();
@@ -40,6 +43,7 @@ const start = async () => {
     startupStep = 'API listener';
     const port = Number(process.env.PORT) || 5000;
     const server = app.listen(port);
+    server.on('close', stopTransactionSyncRelay);
     server.once('listening', () => {
       console.log(`[PaisaFlow] API listening on port ${port}.`);
     });
