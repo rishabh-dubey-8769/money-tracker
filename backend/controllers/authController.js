@@ -1,5 +1,6 @@
+const jwt = require('jsonwebtoken');
 const User = require('../models/user');
-const { generateToken, cookieOptions } = require('../utils/generateToken');
+const { generateToken, generateRefreshToken, cookieOptions, refreshCookieOptions } = require('../utils/generateToken');
 const { hashPassword, verifyPassword } = require('../utils/password');
 
 const serializeAuthenticatedUser = (user) => {
@@ -11,11 +12,17 @@ const serializeAuthenticatedUser = (user) => {
     phone: serialized.contactPhone || '',
     contactPhone: serialized.contactPhone || '',
     role: serialized.role,
+    passwordMode: user?.passwordMode || 'alphanumeric',
+    passwordDigitLength: user?.passwordMode === 'numeric'
+      ? Number(user?.passwordDigitLength || 0) || null
+      : null,
   };
 };
 
 const issueSession = (res, user) => {
-  res.cookie('token', generateToken(user.id || user._id), cookieOptions());
+  const userId = user.id || user._id;
+  res.cookie('token', generateToken(userId), cookieOptions());
+  res.cookie('refreshToken', generateRefreshToken(userId), refreshCookieOptions());
 };
 
 const loginUser = async (req, res, next) => {
@@ -27,7 +34,10 @@ const loginUser = async (req, res, next) => {
     }
 
     const user = await User.findOne({ email }).select('+passwordHash');
-    const verification = user && await verifyPassword(password, user.passwordHash);
+    const numericPasswordValid = user?.passwordMode !== 'numeric' || /^\d{6}$/.test(password);
+    const verification = user && numericPasswordValid
+      ? await verifyPassword(password, user.passwordHash)
+      : null;
     if (!verification?.matches) {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
@@ -49,9 +59,73 @@ const loginUser = async (req, res, next) => {
 
 const me = (req, res) => res.json({ success: true, user: serializeAuthenticatedUser(req.user) });
 
-const logout = (_req, res) => {
+const clearAuthCookies = (res) => {
   res.clearCookie('token', { ...cookieOptions(), maxAge: undefined });
+  res.clearCookie('refreshToken', { ...refreshCookieOptions(), maxAge: undefined });
+};
+
+const verifyActiveUserFromToken = async (token, expectedUse) => {
+  if (!token) return null;
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    if (expectedUse === 'refresh' && payload.tokenUse !== 'refresh') return null;
+    if (expectedUse === 'access' && payload.tokenUse === 'refresh') return null;
+    if (!payload.sub) return null;
+    const user = await User.findById(payload.sub);
+    if (!user || !user.isActive || user.isDeleted) return null;
+    return user;
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') return null;
+    throw error;
+  }
+};
+
+const getSession = async (req, res, next) => {
+  try {
+    const accessToken = req.cookies?.token;
+    const refreshToken = req.cookies?.refreshToken;
+    const accessUser = await verifyActiveUserFromToken(accessToken, 'access');
+    if (accessUser) {
+      return res.json({ success: true, authenticated: true, user: serializeAuthenticatedUser(accessUser) });
+    }
+    const refreshUser = await verifyActiveUserFromToken(refreshToken, 'refresh');
+    if (refreshUser) {
+      issueSession(res, refreshUser);
+      return res.json({ success: true, authenticated: true, user: serializeAuthenticatedUser(refreshUser) });
+    }
+    if (accessToken || refreshToken) clearAuthCookies(res);
+    return res.json({ success: true, authenticated: false, code: 'SESSION_INVALID', user: null });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const refreshSession = async (req, res) => {
+  const refreshToken = req.cookies?.refreshToken;
+  if (!refreshToken) {
+    return res.status(401).json({ success: false, code: 'SESSION_INVALID', message: 'Your session has expired. Sign in again.' });
+  }
+  try {
+    const payload = jwt.verify(refreshToken, process.env.JWT_SECRET);
+    if (payload.tokenUse !== 'refresh' || !payload.sub) throw new Error('Invalid refresh token.');
+    const user = await User.findById(payload.sub);
+    if (!user || !user.isActive || user.isDeleted) {
+      throw new Error('Session is no longer valid.');
+    }
+    issueSession(res, user);
+    return res.json({ success: true });
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError' || error.message === 'Invalid refresh token.' || error.message === 'Session is no longer valid.') {
+      clearAuthCookies(res);
+      return res.status(401).json({ success: false, code: 'SESSION_INVALID', message: 'Your session has expired. Sign in again.' });
+    }
+    throw error;
+  }
+};
+
+const logout = (_req, res) => {
+  clearAuthCookies(res);
   res.json({ success: true, message: 'Signed out.' });
 };
 
-module.exports = { loginUser, me, logout };
+module.exports = { loginUser, me, getSession, refreshSession, logout };

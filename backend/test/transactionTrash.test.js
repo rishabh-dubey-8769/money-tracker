@@ -32,7 +32,16 @@ test('soft delete records both deletion and expiry timestamps', async () => {
   Transaction.findOneAndUpdate = async (query, values) => {
     filter = query;
     update = values;
-    return { _id: query._id };
+    return {
+      _id: query._id,
+      idempotencyKey: 'transaction-idempotency-key',
+      type: 'income',
+      amountPaise: 100,
+      remainingPaise: 0,
+      settlements: [],
+      deletedAt: values.deletedAt,
+      expiresAt: values.expiresAt,
+    };
   };
   try {
     const response = createResponse();
@@ -44,7 +53,9 @@ test('soft delete records both deletion and expiry timestamps', async () => {
     assert.equal(filter.deletedAt, null);
     assert.ok(update.deletedAt instanceof Date);
     assert.equal(update.expiresAt.getTime() - update.deletedAt.getTime(), 30 * 24 * 60 * 60 * 1000);
-    assert.deepEqual(response.body, { success: true });
+    assert.equal(response.body.success, true);
+    assert.equal(response.body.committed, true);
+    assert.equal(new Date(response.body.record.deletedAt).getTime(), update.deletedAt.getTime());
   } finally {
     Transaction.findOneAndUpdate = original;
   }

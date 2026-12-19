@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 const Transaction = require('../models/transaction');
+const { publishUserSyncEvent, streamUserSync } = require('../utils/transactionSync');
+const { MutationTimeoutError, createMutationDeadline, runMutationQuery } = require('../utils/mutationDeadline');
 
 const TYPES = new Set(['income', 'expenditure', 'collect', 'pay']);
 const MODES = new Set(['UPI', 'Cash', 'Cheque']);
@@ -51,6 +53,12 @@ const serialize = (item) => ({
   updatedAt: item.updatedAt,
 });
 const sendError = (res, status, message) => res.status(status).json({ success: false, message });
+const sendMutationError = (error, res, next) => {
+  if (error instanceof MutationTimeoutError || error.code === 'MUTATION_TIMEOUT') {
+    return sendError(res, 503, error.message);
+  }
+  return next(error);
+};
 
 const listTransactions = async (req, res, next) => {
   try {
@@ -171,6 +179,8 @@ const listTransactions = async (req, res, next) => {
 };
 
 const createTransaction = async (req, res, next) => {
+  const deadline = createMutationDeadline();
+  let idempotencyKey = '';
   try {
     const body = req.body || {};
     const amountPaise = parsePaise(body.amount);
@@ -182,7 +192,7 @@ const createTransaction = async (req, res, next) => {
     if ((body.type === 'collect' || body.type === 'pay') && body.dueDate && !isValidDate(body.dueDate)) {
       return sendError(res, 400, 'Due date must be a valid ISO date.');
     }
-    const idempotencyKey = String(body.idempotencyKey || '').slice(0, 80);
+    idempotencyKey = String(body.idempotencyKey || '').slice(0, 80);
     if (idempotencyKey.length < 16) return sendError(res, 400, 'A valid idempotency key is required.');
     const values = {
       userId: req.user._id,
@@ -202,69 +212,166 @@ const createTransaction = async (req, res, next) => {
       remindMe: body.remindMe === true,
       note: String(body.note || '').trim().slice(0, 1000),
     };
-    const transaction = await Transaction.findOneAndUpdate(
+    const transactionQuery = Transaction.findOneAndUpdate(
       { userId: req.user._id, idempotencyKey },
       { $setOnInsert: values },
       { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
     );
-    res.status(201).json({ success: true, record: serialize(transaction) });
+    const transaction = await runMutationQuery(transactionQuery, deadline);
+    const record = serialize(transaction);
+    res.status(201).json({ success: true, committed: true, record });
+    publishUserSyncEvent(req.user._id, {
+      entity: 'transaction',
+      operation: 'created',
+      recordId: record.id,
+      originClientId: req.get?.('x-client-id'),
+      payload: { record },
+    });
   } catch (error) {
-    if (error.code === 11000) return sendError(res, 409, 'This transaction was already submitted.');
-    next(error);
+    if (error.code === 11000 && idempotencyKey) {
+      try {
+        const duplicate = await runMutationQuery(
+          Transaction.findOne({ userId: req.user._id, idempotencyKey }),
+          deadline,
+        );
+        if (duplicate) {
+          const record = serialize(duplicate);
+          res.status(201).json({ success: true, committed: true, record, duplicate: true });
+          publishUserSyncEvent(req.user._id, {
+            entity: 'transaction',
+            operation: 'created',
+            recordId: record.id,
+            originClientId: req.get?.('x-client-id'),
+            payload: { record },
+          });
+          return;
+        }
+      } catch (lookupError) {
+        return sendMutationError(lookupError, res, next);
+      }
+      return sendError(res, 409, 'This transaction was already submitted.');
+    }
+    return sendMutationError(error, res, next);
   }
 };
 
 const settleTransaction = async (req, res, next) => {
+  const deadline = createMutationDeadline();
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
     const amountPaise = parsePaise(req.body?.amount);
     const date = String(req.body?.date || new Date().toISOString().slice(0, 10));
     const paymentMode = req.body?.paymentMode || 'UPI';
-    if (!amountPaise || !isValidDate(date) || !MODES.has(paymentMode)) {
+    const idempotencyKey = String(req.get?.('idempotency-key') || req.body?.idempotencyKey || '').trim();
+    if (!amountPaise || !isValidDate(date) || !MODES.has(paymentMode) || idempotencyKey.length < 16 || idempotencyKey.length > 80) {
       return sendError(res, 400, 'Provide a valid settlement amount, date, and payment mode.');
     }
-    const item = await Transaction.findOne({ _id: req.params.id, userId: req.user._id, deletedAt: null });
+    const item = await runMutationQuery(
+      Transaction.findOne({ _id: req.params.id, userId: req.user._id, deletedAt: null }),
+      deadline,
+    );
     if (!item || !['collect', 'pay'].includes(item.type)) return sendError(res, 404, 'Open balance not found.');
+    const existingSettlement = (item.settlements || []).find((settlement) => settlement.idempotencyKey === idempotencyKey);
+    if (existingSettlement) {
+      return res.json({ success: true, committed: true, record: serialize(item), duplicate: true });
+    }
     if (amountPaise > item.remainingPaise) return sendError(res, 400, 'Settlement cannot exceed the remaining balance.');
-    const wasUpdated = await Transaction.findOneAndUpdate(
-      { _id: item._id, userId: req.user._id, remainingPaise: item.remainingPaise, status: 'pending', deletedAt: null },
+    const updateQuery = Transaction.findOneAndUpdate(
+      {
+        _id: item._id,
+        userId: req.user._id,
+        remainingPaise: item.remainingPaise,
+        status: 'pending',
+        deletedAt: null,
+        settlements: { $not: { $elemMatch: { idempotencyKey } } },
+      },
       {
         $inc: { remainingPaise: -amountPaise },
-        $push: { settlements: { amountPaise, date, paymentMode, note: String(req.body?.note || '').slice(0, 500) } },
+        $push: { settlements: { idempotencyKey, amountPaise, date, paymentMode, note: String(req.body?.note || '').slice(0, 500) } },
         $set: { status: amountPaise === item.remainingPaise ? 'settled' : 'pending' },
       },
       { new: true, runValidators: true }
     );
-    if (!wasUpdated) return sendError(res, 409, 'This balance changed. Refresh and retry the settlement.');
-    res.json({ success: true, record: serialize(wasUpdated) });
-  } catch (error) { next(error); }
+    const wasUpdated = await runMutationQuery(updateQuery, deadline);
+    if (!wasUpdated) {
+      const current = await runMutationQuery(
+        Transaction.findOne({ _id: item._id, userId: req.user._id, deletedAt: null }),
+        deadline,
+      );
+      if ((current?.settlements || []).some((settlement) => settlement.idempotencyKey === idempotencyKey)) {
+        return res.json({ success: true, committed: true, record: serialize(current), duplicate: true });
+      }
+      return sendError(res, 409, 'This balance changed. Refresh and retry the settlement.');
+    }
+    const record = serialize(wasUpdated);
+    res.json({ success: true, committed: true, record });
+    publishUserSyncEvent(req.user._id, {
+      entity: 'transaction',
+      operation: 'settled',
+      recordId: record.id,
+      originClientId: req.get?.('x-client-id'),
+      payload: { record },
+    });
+  } catch (error) { sendMutationError(error, res, next); }
 };
 
 const deleteTransaction = async (req, res, next) => {
+  const deadline = createMutationDeadline();
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
     const deletedAt = new Date();
-    const deleted = await Transaction.findOneAndUpdate(
+    const deleted = await runMutationQuery(Transaction.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id, deletedAt: null },
       { deletedAt, expiresAt: new Date(deletedAt.getTime() + 30 * 86400000) },
       { new: true }
-    );
-    if (!deleted) return sendError(res, 404, 'Transaction not found.');
-    res.json({ success: true });
-  } catch (error) { next(error); }
+    ), deadline);
+    if (!deleted) {
+      const existing = await runMutationQuery(
+        Transaction.findOne({ _id: req.params.id, userId: req.user._id }),
+        deadline,
+      );
+      if (!existing?.deletedAt) return sendError(res, 404, 'Transaction not found.');
+      return res.json({ success: true, committed: true, alreadyDeleted: true, record: serialize(existing) });
+    }
+    const record = serialize(deleted);
+    res.json({ success: true, committed: true, record });
+    publishUserSyncEvent(req.user._id, {
+      entity: 'transaction',
+      operation: 'binned',
+      recordId: record.id,
+      originClientId: req.get?.('x-client-id'),
+      payload: { record },
+    });
+  } catch (error) { sendMutationError(error, res, next); }
 };
 
 const restoreTransaction = async (req, res, next) => {
+  const deadline = createMutationDeadline();
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
-    const restored = await Transaction.findOneAndUpdate(
+    const restored = await runMutationQuery(Transaction.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id, deletedAt: { $gt: new Date(Date.now() - 30 * 86400000) } },
       { deletedAt: null, expiresAt: null },
       { new: true }
-    );
-    if (!restored) return sendError(res, 404, 'Transaction is no longer available to restore.');
-    res.json({ success: true, record: serialize(restored) });
-  } catch (error) { next(error); }
+    ), deadline);
+    if (!restored) {
+      const existing = await runMutationQuery(
+        Transaction.findOne({ _id: req.params.id, userId: req.user._id, deletedAt: null }),
+        deadline,
+      );
+      if (!existing) return sendError(res, 404, 'Transaction is no longer available to restore.');
+      return res.json({ success: true, committed: true, alreadyRestored: true, record: serialize(existing) });
+    }
+    const record = serialize(restored);
+    res.json({ success: true, committed: true, record });
+    publishUserSyncEvent(req.user._id, {
+      entity: 'transaction',
+      operation: 'restored',
+      recordId: record.id,
+      originClientId: req.get?.('x-client-id'),
+      payload: { record },
+    });
+  } catch (error) { sendMutationError(error, res, next); }
 };
 
 const listTrash = async (req, res, next) => {
@@ -368,16 +475,24 @@ const listTrash = async (req, res, next) => {
 };
 
 const permanentlyDeleteTransaction = async (req, res, next) => {
+  const deadline = createMutationDeadline();
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return sendError(res, 400, 'Invalid transaction ID.');
-    const deleted = await Transaction.findOneAndDelete({
+    const deleted = await runMutationQuery(Transaction.findOneAndDelete({
       _id: req.params.id,
       userId: req.user._id,
       deletedAt: { $ne: null },
-    });
-    if (!deleted) return sendError(res, 404, 'Deleted transaction not found.');
-    res.json({ success: true });
-  } catch (error) { next(error); }
+    }), deadline);
+    res.json({ success: true, committed: true, alreadyDeleted: !deleted });
+    if (deleted) {
+      publishUserSyncEvent(req.user._id, {
+        entity: 'transaction',
+        operation: 'permanently_deleted',
+        recordId: String(deleted._id),
+        originClientId: req.get?.('x-client-id'),
+      });
+    }
+  } catch (error) { sendMutationError(error, res, next); }
 };
 
 module.exports = {
@@ -388,6 +503,7 @@ module.exports = {
   restoreTransaction,
   listTrash,
   permanentlyDeleteTransaction,
+  streamUserSync,
   parsePaise,
   normalizePhone,
   isValidDate,

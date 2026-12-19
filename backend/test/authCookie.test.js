@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { cookieOptions } = require('../utils/generateToken');
+const { cookieOptions, refreshCookieOptions } = require('../utils/generateToken');
 
 const withEnvironment = (environment, callback) => {
   const original = {
@@ -45,5 +45,17 @@ test('configured SameSite cookie settings are normalized and respected', () => {
   withEnvironment({ nodeEnv: 'production', cookieSameSite: 'LAX' }, () => {
     assert.equal(cookieOptions().sameSite, 'lax');
     assert.equal(cookieOptions().secure, true);
+  });
+});
+
+test('refresh cookies are HTTP-only and persist longer than access cookies', () => {
+  withEnvironment({ nodeEnv: 'production', cookieSameSite: undefined }, () => {
+    assert.deepEqual(refreshCookieOptions(), {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      maxAge: 30 * 24 * 60 * 60 * 1000,
+      path: '/',
+    });
   });
 });

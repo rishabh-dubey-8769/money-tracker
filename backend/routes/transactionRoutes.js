@@ -7,11 +7,13 @@ const {
   restoreTransaction,
   listTrash,
   permanentlyDeleteTransaction,
+  streamUserSync,
 } = require('../controllers/transactionController');
 const { protect } = require('../middleware/authMiddleware');
 
 const router = express.Router();
 router.use(protect);
+router.get('/events', streamUserSync);
 router.get('/', listTransactions);
 router.post('/', createTransaction);
 router.post('/:id/settlements', settleTransaction);

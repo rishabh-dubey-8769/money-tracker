@@ -12,6 +12,8 @@ const {
   updateProfile,
   changeEmail,
 } = require('../controllers/trackerAuthController');
+const { loginUser } = require('../controllers/authController');
+const { hashPassword } = require('../utils/password');
 const {
   listTrash,
   permanentlyDeleteTransaction,
@@ -47,6 +49,40 @@ test('tracker sign-in rejects mobile-number authentication', async () => {
   const response = createResponse();
   await login({ body: { phone: '+14155550123', password: 'anything' } }, response, (error) => { throw error; });
   assert.equal(response.statusCode, 400);
+});
+
+test('authenticated password login returns password mode metadata without a public lookup', async () => {
+  const originals = {
+    jwtSecret: process.env.JWT_SECRET,
+    userFindOne: User.findOne,
+  };
+  process.env.JWT_SECRET = 'tracker-auth-test-secret';
+  const password = '012345';
+  const user = new User({
+    name: 'Numeric Owner',
+    email: 'numeric@example.com',
+    passwordHash: await hashPassword(password),
+    passwordMode: 'numeric',
+    passwordDigitLength: password.length,
+    role: 'user',
+  });
+  User.findOne = () => ({ select: async () => user });
+  try {
+    const response = createResponse();
+    await loginUser({ body: { email: user.email, password } }, response, (error) => { throw error; });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.body.user.passwordMode, 'numeric');
+    assert.equal(response.body.user.passwordDigitLength, password.length);
+    assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
+
+    const invalidLengthResponse = createResponse();
+    await loginUser({ body: { email: user.email, password: `${password}78` } }, invalidLengthResponse, (error) => { throw error; });
+    assert.equal(invalidLengthResponse.statusCode, 401);
+  } finally {
+    if (originals.jwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originals.jwtSecret;
+    User.findOne = originals.userFindOne;
+  }
 });
 
 test('tracker signup creates an email-only personal account after verified OTP', async () => {
@@ -86,12 +122,90 @@ test('tracker signup creates an email-only personal account after verified OTP',
     assert.equal(created.contactPhone, undefined);
     assert.equal(consumed.contact, 'test@example.com');
     assert.equal(consumed.purpose, 'register');
-    assert.equal(response.cookies.length, 1);
+    assert.equal(response.cookies.length, 2);
     assert.equal(response.body.user.email, 'test@example.com');
     assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
   } finally {
     if (originals.jwtSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = originals.jwtSecret;
+    User.exists = originals.userExists;
+    User.create = originals.userCreate;
+    Otp.findOneAndDelete = originals.otpFindOneAndDelete;
+  }
+});
+
+test('tracker signup stores numeric mode and the fixed six-digit length', async () => {
+  const originals = {
+    jwtSecret: process.env.JWT_SECRET,
+    userExists: User.exists,
+    userCreate: User.create,
+    otpFindOneAndDelete: Otp.findOneAndDelete,
+  };
+  let created;
+  process.env.JWT_SECRET = 'tracker-auth-test-secret';
+  User.exists = async () => false;
+  User.create = async (attributes) => {
+    created = attributes;
+    return new User(attributes);
+  };
+  Otp.findOneAndDelete = async () => ({ id: 'verified-otp' });
+  try {
+    const response = createResponse();
+    const password = '012345';
+    await register({
+      body: {
+        name: 'Numeric Owner',
+        email: 'numeric@example.com',
+        password,
+        passwordMode: 'numeric',
+        verificationToken: 'e'.repeat(64),
+      },
+    }, response, (error) => { throw error; });
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(created.passwordMode, 'numeric');
+    assert.equal(created.passwordDigitLength, password.length);
+    assert.notEqual(created.passwordHash, password);
+    assert.equal((await require('../utils/password').verifyPassword(password, created.passwordHash)).matches, true);
+    assert.equal(response.body.user.passwordMode, 'numeric');
+    assert.equal(response.body.user.passwordDigitLength, password.length);
+  } finally {
+    if (originals.jwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originals.jwtSecret;
+    User.exists = originals.userExists;
+    User.create = originals.userCreate;
+    Otp.findOneAndDelete = originals.otpFindOneAndDelete;
+  }
+});
+
+test('tracker signup rejects numeric passwords unless they contain exactly six digits', async () => {
+  const originals = {
+    userExists: User.exists,
+    userCreate: User.create,
+    otpFindOneAndDelete: Otp.findOneAndDelete,
+  };
+  let createCalled = false;
+  let otpConsumed = false;
+  User.exists = async () => false;
+  User.create = async () => { createCalled = true; };
+  Otp.findOneAndDelete = async () => { otpConsumed = true; return { id: 'verified-otp' }; };
+  try {
+    for (const password of ['12345', '1234567', '12a456']) {
+      const response = createResponse();
+      await register({
+        body: {
+          name: 'Numeric Owner',
+          email: 'numeric@example.com',
+          password,
+          passwordMode: 'numeric',
+          verificationToken: 'f'.repeat(64),
+        },
+      }, response, (error) => { throw error; });
+      assert.equal(response.statusCode, 400);
+    }
+    assert.equal(createCalled, false);
+    assert.equal(otpConsumed, false);
+  } finally {
     User.exists = originals.userExists;
     User.create = originals.userCreate;
     Otp.findOneAndDelete = originals.otpFindOneAndDelete;
@@ -234,6 +348,120 @@ test('tracker password reset consumes a verified email OTP before updating the p
   }
 });
 
+test('tracker password reset stores numeric mode and fixed six-digit length', async () => {
+  const originals = {
+    jwtSecret: process.env.JWT_SECRET,
+    userFindOneAndUpdate: User.findOneAndUpdate,
+    otpFindOneAndDelete: Otp.findOneAndDelete,
+  };
+  let update;
+  process.env.JWT_SECRET = 'tracker-auth-test-secret';
+  User.findOneAndUpdate = async (filter, changes) => {
+    update = { filter, changes };
+    return new User({
+      name: 'Numeric Owner',
+      email: filter.email,
+      role: 'user',
+      passwordHash: changes.passwordHash,
+      passwordMode: changes.passwordMode,
+      passwordDigitLength: changes.passwordDigitLength,
+    });
+  };
+  Otp.findOneAndDelete = async () => ({ id: 'verified-otp' });
+  try {
+    const response = createResponse();
+    const password = '123456';
+    await resetPassword({
+      body: {
+        email: 'numeric@example.com',
+        password,
+        passwordMode: 'numeric',
+        verificationToken: 'a'.repeat(64),
+      },
+    }, response, (error) => { throw error; });
+    assert.equal(response.statusCode, 200);
+    assert.equal(update.changes.passwordMode, 'numeric');
+    assert.equal(update.changes.passwordDigitLength, 6);
+    assert.equal(response.body.user.passwordDigitLength, 6);
+  } finally {
+    if (originals.jwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originals.jwtSecret;
+    User.findOneAndUpdate = originals.userFindOneAndUpdate;
+    Otp.findOneAndDelete = originals.otpFindOneAndDelete;
+  }
+});
+
+test('tracker password reset preserves leading zeroes for legacy newPassword payloads', async () => {
+  const originals = {
+    jwtSecret: process.env.JWT_SECRET,
+    userFindOneAndUpdate: User.findOneAndUpdate,
+    otpFindOneAndDelete: Otp.findOneAndDelete,
+  };
+  let update;
+  process.env.JWT_SECRET = 'tracker-auth-test-secret';
+  User.findOneAndUpdate = async (filter, changes) => {
+    update = changes;
+    return new User({
+      name: 'Leading Zero Owner',
+      email: filter.email,
+      role: 'user',
+      passwordHash: changes.passwordHash,
+      passwordMode: changes.passwordMode,
+      passwordDigitLength: changes.passwordDigitLength,
+    });
+  };
+  Otp.findOneAndDelete = async () => ({ id: 'verified-otp' });
+  try {
+    const response = createResponse();
+    await resetPassword({
+      body: {
+        email: 'leading-zero@example.com',
+        newPassword: '000001',
+        verificationToken: 'c'.repeat(64),
+      },
+    }, response, (error) => { throw error; });
+    assert.equal(response.statusCode, 200);
+    assert.equal(update.passwordMode, 'numeric');
+    assert.equal(update.passwordDigitLength, 6);
+  } finally {
+    if (originals.jwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originals.jwtSecret;
+    User.findOneAndUpdate = originals.userFindOneAndUpdate;
+    Otp.findOneAndDelete = originals.otpFindOneAndDelete;
+  }
+});
+
+test('tracker password reset rejects numeric passwords unless they contain exactly six digits', async () => {
+  const originals = {
+    userFindOneAndUpdate: User.findOneAndUpdate,
+    otpFindOneAndDelete: Otp.findOneAndDelete,
+  };
+  let updateAttempted = false;
+  let otpConsumed = false;
+  User.findOneAndUpdate = async () => { updateAttempted = true; };
+  Otp.findOneAndDelete = async () => { otpConsumed = true; return { id: 'verified-otp' }; };
+  try {
+    for (const password of ['12345', '1234567', '12a456', 123456]) {
+      const response = createResponse();
+      await resetPassword({
+        body: {
+          email: 'numeric@example.com',
+          password,
+          passwordMode: 'numeric',
+          verificationToken: 'b'.repeat(64),
+        },
+      }, response, (error) => { throw error; });
+      assert.equal(response.statusCode, 400);
+      assert.equal(response.body.field, 'password');
+    }
+    assert.equal(updateAttempted, false);
+    assert.equal(otpConsumed, false);
+  } finally {
+    User.findOneAndUpdate = originals.userFindOneAndUpdate;
+    Otp.findOneAndDelete = originals.otpFindOneAndDelete;
+  }
+});
+
 test('tracker password reset rejects an unverified email before changing credentials', async () => {
   const originalFindOneAndUpdate = User.findOneAndUpdate;
   const response = createResponse();
@@ -269,6 +497,7 @@ test('tracker profile updates only the signed-in user name and contact phone', a
     assert.equal(response.statusCode, 200);
     assert.equal(updateCall[0], 'account-id');
     assert.deepEqual(updateCall[1], { $set: { name: 'New Name', contactPhone: '+1 415 555 0100' } });
+    assert.equal(response.body.committed, true);
     assert.equal(response.body.user.name, 'New Name');
     assert.equal(response.body.user.phone, '+1 415 555 0100');
     assert.equal(response.body.user.email, 'user@example.com');
@@ -367,8 +596,51 @@ test('tracker permanent deletion requires an already trashed record owned by the
     }, response, (error) => { throw error; });
     assert.equal(query.userId, 'account-id');
     assert.deepEqual(query.deletedAt, { $ne: null });
-    assert.deepEqual(response.body, { success: true });
+    assert.deepEqual(response.body, { success: true, committed: true, alreadyDeleted: false });
   } finally {
     Transaction.findOneAndDelete = originalFindOneAndDelete;
+  }
+});
+
+test('verifyEmailOtp extends verification token expiry window for password reset completion', async () => {
+  const originals = {
+    userFindOne: User.findOne,
+    otpFindOne: Otp.findOne,
+    otpFindOneAndUpdate: Otp.findOneAndUpdate,
+    otpSecret: process.env.OTP_SECRET,
+  };
+  process.env.OTP_SECRET = 'tracker-otp-extend-test-secret';
+  const crypto = require('crypto');
+  const code = '123456';
+  const codeHash = crypto.createHmac('sha256', process.env.OTP_SECRET).update(code).digest('hex');
+  const soonExpiring = new Date(Date.now() + 10_000);
+  let updatedSet;
+  User.findOne = async () => ({ email: 'owner@example.com', isActive: true, isDeleted: false });
+  Otp.findOne = async () => ({
+    _id: 'otp-record-1',
+    contact: 'owner@example.com',
+    purpose: 'reset_password',
+    codeHash,
+    attempts: 0,
+    expiresAt: soonExpiring,
+  });
+  Otp.findOneAndUpdate = async (_filter, update) => {
+    updatedSet = update.$set;
+    return { _id: 'otp-record-1', ...updatedSet };
+  };
+  try {
+    const response = createResponse();
+    await verifyEmailOtp({
+      body: { email: 'owner@example.com', purpose: 'reset_password', otp: code },
+    }, response, (error) => { throw error; });
+    assert.equal(response.statusCode, 200);
+    assert.ok(response.body.verificationToken);
+    assert.ok(updatedSet.expiresAt.getTime() >= Date.now() + 9 * 60_000);
+  } finally {
+    User.findOne = originals.userFindOne;
+    Otp.findOne = originals.otpFindOne;
+    Otp.findOneAndUpdate = originals.otpFindOneAndUpdate;
+    if (originals.otpSecret === undefined) delete process.env.OTP_SECRET;
+    else process.env.OTP_SECRET = originals.otpSecret;
   }
 });

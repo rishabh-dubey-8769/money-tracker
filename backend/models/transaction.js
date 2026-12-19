@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 
 const settlementSchema = new mongoose.Schema({
+  idempotencyKey: { type: String, trim: true, maxlength: 80, default: '' },
   amountPaise: { type: Number, required: true, min: 1 },
   date: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
   paymentMode: { type: String, enum: ['UPI', 'Cash', 'Cheque'], required: true },

@@ -1,8 +1,9 @@
 const crypto = require('crypto');
 const Otp = require('../models/otp');
 const sendBrevoEmail = require('./sendBrevoEmail');
+const { otpDigits: OTP_DIGIT_COUNT } = require('../../shared/authPolicy.json');
 
-const createOtp = () => crypto.randomInt(100000, 1000000).toString();
+const createOtp = () => crypto.randomInt(0, 10 ** OTP_DIGIT_COUNT).toString().padStart(OTP_DIGIT_COUNT, '0');
 const hashOtp = (code) =>
   crypto.createHmac('sha256', process.env.OTP_SECRET || process.env.JWT_SECRET).update(code).digest('hex');
 const hashVerificationToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
@@ -57,10 +58,18 @@ const verifyOtp = async (contact, purpose, code) => {
     return null;
   }
 
+  const now = new Date();
   const verificationToken = crypto.randomBytes(32).toString('hex');
+  const verifiedExpiresAt = new Date(Math.max(record.expiresAt.getTime(), now.getTime() + 10 * 60_000));
   const verified = await Otp.findOneAndUpdate(
-    { _id: record._id, codeHash: record.codeHash, attempts: { $lt: 5 }, expiresAt: { $gt: new Date() } },
-    { $set: { verifiedAt: new Date(), verificationTokenHash: hashVerificationToken(verificationToken) } },
+    { _id: record._id, codeHash: record.codeHash, attempts: { $lt: 5 }, expiresAt: { $gt: now } },
+    {
+      $set: {
+        verifiedAt: now,
+        verificationTokenHash: hashVerificationToken(verificationToken),
+        expiresAt: verifiedExpiresAt,
+      },
+    },
     { new: true }
   );
   return verified ? verificationToken : null;
@@ -79,4 +88,4 @@ const consumeVerifiedOtp = async (contact, purpose, verificationToken) => {
   return Boolean(record);
 };
 
-module.exports = { issueOtp, verifyOtp, consumeVerifiedOtp };
+module.exports = { issueOtp, verifyOtp, consumeVerifiedOtp, OTP_DIGIT_COUNT };

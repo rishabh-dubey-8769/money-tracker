@@ -6,6 +6,8 @@ const userSchema = new mongoose.Schema(
     email: { type: String, trim: true, lowercase: true, unique: true, sparse: true },
     contactPhone: { type: String, trim: true, maxlength: 16 },
     passwordHash: { type: String, required: true, select: false },
+    passwordMode: { type: String, enum: ['alphanumeric', 'numeric'], default: 'alphanumeric' },
+    passwordDigitLength: { type: Number, min: 6, max: 6, default: null },
     role: { type: String, default: 'user' },
     isActive: { type: Boolean, default: true },
     isDeleted: { type: Boolean, default: false, index: true },
