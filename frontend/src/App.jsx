@@ -4,6 +4,24 @@ import { createPortal } from 'react-dom';
 import PaginationFooter from './PaginationFooter';
 import { DEFAULT_PAGE_SIZE, deduplicateItems, usePaginatedList } from './pagination';
 import { TiltSurface, useAccountMotionTier } from './accountFx.jsx';
+import { SUPABASE_ENABLED } from './lib/supabaseClient';
+import {
+  completeSupabaseAuthProfile,
+  createSupabaseTransaction,
+  fetchSupabaseTransactions,
+  fetchSupabaseTrash,
+  getSupabaseSessionUser,
+  permanentlyDeleteSupabaseTransaction,
+  restoreSupabaseTransaction,
+  sendSupabaseOtp,
+  settleSupabaseTransaction,
+  signInWithSupabase,
+  signOutSupabase,
+  softDeleteSupabaseTransaction,
+  subscribeSupabaseRealtime,
+  updateSupabaseProfile,
+  verifySupabaseOtp,
+} from './lib/supabaseData';
 import mutationPolicy from '../../shared/mutationPolicy.json';
 import authPolicy from '../../shared/authPolicy.json';
 import {
@@ -1518,7 +1536,7 @@ function App() {
   const requireAuthenticated = () => {
     if (!isAuthenticated) throw new Error('Sign in is required to view or change personal records.');
   };
-  const runRemoteMutation = async ({ url, init, label, idempotencyKey = makeId(), retry }) => {
+  const runRemoteMutation = async ({ url, init, execute, label, idempotencyKey = makeId(), retry }) => {
     requireAuthenticated();
     if (activeMutationRef.current) {
       throw new Error('Another change is still being confirmed. Wait for it to finish, then retry.');
@@ -1535,6 +1553,15 @@ function App() {
     setApiError('');
     setMutationStatus({ state: 'pending', label });
     const request = (async () => {
+      if (typeof execute === 'function') {
+        const body = await execute();
+        if (!body?.success || body.committed !== true) {
+          const error = new Error(body?.message || 'The server did not confirm the database commit.');
+          error.code = body?.code || 'MUTATION_REJECTED';
+          throw error;
+        }
+        return body;
+      }
       const requestInit = {
         ...init,
         headers,
@@ -1746,7 +1773,7 @@ function App() {
   }, [pinLockEnabled, appLocked]);
   useEffect(() => {
     let active = true;
-    if (!readCachedAuthenticatedUser()) {
+    if (!SUPABASE_ENABLED && !readCachedAuthenticatedUser()) {
       setAuthUser(null);
       setVerifiedAuthUserId('');
       setRemoteMode(false);
@@ -1759,6 +1786,25 @@ function App() {
       try {
         for (let attempt = 0; attempt < 2; attempt += 1) {
           try {
+            if (SUPABASE_ENABLED) {
+              const supaUser = await getSupabaseSessionUser();
+              if (!supaUser) {
+                if (active) {
+                  const cachedUser = readCachedAuthenticatedUser();
+                  clearPrivateAppState(cachedUser?.id, cachedUser
+                    ? 'Your account session has expired. Please sign in again.'
+                    : '');
+                }
+                return;
+              }
+              if (active) {
+                setAuthUser(supaUser);
+                setVerifiedAuthUserId(getAuthUserId(supaUser));
+                setRemoteMode(true);
+                if (!cacheAuthenticatedUser(supaUser)) setApiError('Your session is active, but this browser could not save the profile cache.');
+              }
+              return;
+            }
             const response = await fetch(`${API_BASE}/api/auth/session`, { credentials: 'include' });
             const body = await response.json().catch(() => ({}));
             if (!response.ok || !body?.success) {
@@ -1851,6 +1897,24 @@ function App() {
   useEffect(() => {
     if (!isAuthenticated || !authUserId) return undefined;
     let active = true;
+    if (SUPABASE_ENABLED) {
+      const unsubscribeRealtime = subscribeSupabaseRealtime(authUserId, () => {
+        if (active && document.visibilityState === 'visible' && navigator.onLine) {
+          requestRemoteResync();
+        }
+      });
+      const reconcileWhenOnline = () => {
+        if (document.visibilityState === 'visible' && navigator.onLine) requestRemoteResync();
+      };
+      document.addEventListener('visibilitychange', reconcileWhenOnline);
+      window.addEventListener('online', reconcileWhenOnline);
+      return () => {
+        active = false;
+        unsubscribeRealtime();
+        document.removeEventListener('visibilitychange', reconcileWhenOnline);
+        window.removeEventListener('online', reconcileWhenOnline);
+      };
+    }
     let source;
     try {
       source = new EventSource(
@@ -2015,16 +2079,31 @@ function App() {
       setRemoteLoading(true);
       setRefreshing(false);
       try {
-        const response = await fetch(getTransactionsUrl({
-          activeModule, range, search, amountSort, sortBy, selectedPerson,
-          status: statusFilter === 'overdue' ? 'pending' : statusFilter,
-          paymentMode: paymentModeFilter,
-        }), {
-          credentials: 'include',
-          signal: controller.signal,
-        });
-        const body = await response.json();
-        if (!response.ok || !body.success) throw new Error(body.message || 'Could not load your cloud transactions.');
+        const body = SUPABASE_ENABLED
+          ? await fetchSupabaseTransactions({
+              userId: authUserId,
+              activeModule,
+              range,
+              search,
+              amountSort,
+              sortBy,
+              selectedPerson,
+              status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+              paymentMode: paymentModeFilter,
+            })
+          : await (async () => {
+              const response = await fetch(getTransactionsUrl({
+                activeModule, range, search, amountSort, sortBy, selectedPerson,
+                status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+                paymentMode: paymentModeFilter,
+              }), {
+                credentials: 'include',
+                signal: controller.signal,
+              });
+              const parsed = await response.json();
+              if (!response.ok || !parsed.success) throw new Error(parsed.message || 'Could not load your cloud transactions.');
+              return parsed;
+            })();
         if (!active || generation !== remoteFetchGeneration.current || requestedUserId !== authUserId) return;
         setRecords(normalizeApiRecords(body.records));
         setRemoteSummary(body.summary);
@@ -2064,12 +2143,14 @@ function App() {
     if (!isAuthenticated || !authUserId) return undefined;
     let active = true;
     const generation = ++trashFetchGeneration.current;
-    fetch(`${API_BASE}/api/transactions/trash?limit=1`, { credentials: 'include' })
-      .then(async (response) => {
-        const body = await response.json();
-        if (!response.ok || !body.success) throw new Error(body.message || 'Could not load the Bin count.');
-        return body;
-      })
+    (SUPABASE_ENABLED
+      ? fetchSupabaseTrash({ userId: authUserId, limit: 1 })
+      : fetch(`${API_BASE}/api/transactions/trash?limit=1`, { credentials: 'include' })
+          .then(async (response) => {
+            const body = await response.json();
+            if (!response.ok || !body.success) throw new Error(body.message || 'Could not load the Bin count.');
+            return body;
+          }))
       .then((body) => {
         if (active && generation === trashFetchGeneration.current) {
           setTrashTotalCount(Number(body.totalCount) || 0);
@@ -2255,6 +2336,9 @@ function App() {
         url: `${API_BASE}/api/transactions`,
         label: `Saving ${MODULES[record.type].short}`,
         idempotencyKey,
+        execute: SUPABASE_ENABLED
+          ? () => createSupabaseTransaction(authUserId, record, idempotencyKey)
+          : undefined,
         init: {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2301,6 +2385,9 @@ function App() {
         url: `${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/settlements`,
         label: 'Saving settlement',
         idempotencyKey,
+        execute: SUPABASE_ENABLED
+          ? () => settleSupabaseTransaction(authUserId, record, requestSettlement, idempotencyKey)
+          : undefined,
         init: {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2337,6 +2424,9 @@ function App() {
         url: `${API_BASE}/api/transactions/${encodeURIComponent(id)}`,
         label: 'Moving transaction to Bin',
         idempotencyKey,
+        execute: SUPABASE_ENABLED
+          ? () => softDeleteSupabaseTransaction(authUserId, id)
+          : undefined,
         init: { method: 'DELETE' },
         retry: () => deleteRecord(id, { batch, idempotencyKey }),
       });
@@ -2498,13 +2588,29 @@ function App() {
       const generation = ++remoteFetchGeneration.current;
       setRemoteLoading(true);
       try {
-        const response = await fetch(getTransactionsUrl({
-          activeModule, range, search, amountSort, sortBy, selectedPerson, cursor: remoteCursor,
-          status: statusFilter === 'overdue' ? 'pending' : statusFilter,
-          paymentMode: paymentModeFilter,
-        }), { credentials: 'include' });
-        const body = await response.json();
-        if (!response.ok || !body.success) throw new Error(body.message || 'Could not load more records.');
+        const body = SUPABASE_ENABLED
+          ? await fetchSupabaseTransactions({
+              userId: authUserId,
+              activeModule,
+              range,
+              search,
+              amountSort,
+              sortBy,
+              selectedPerson,
+              offset: Number(remoteCursor) || 0,
+              status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+              paymentMode: paymentModeFilter,
+            })
+          : await (async () => {
+              const response = await fetch(getTransactionsUrl({
+                activeModule, range, search, amountSort, sortBy, selectedPerson, cursor: remoteCursor,
+                status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+                paymentMode: paymentModeFilter,
+              }), { credentials: 'include' });
+              const parsed = await response.json();
+              if (!response.ok || !parsed.success) throw new Error(parsed.message || 'Could not load more records.');
+              return parsed;
+            })();
         if (generation !== remoteFetchGeneration.current) return false;
         setRecords((current) => [...current, ...normalizeApiRecords(body.records)]);
         setRemoteCursor(body.nextCursor);
@@ -2527,13 +2633,28 @@ function App() {
     setRemoteLoading(true);
     const generation = ++remoteFetchGeneration.current;
     try {
-      const response = await fetch(getTransactionsUrl({
-        activeModule, range, search, amountSort, sortBy, selectedPerson,
-        status: statusFilter === 'overdue' ? 'pending' : statusFilter,
-        paymentMode: paymentModeFilter,
-      }), { credentials: 'include' });
-      const body = await response.json();
-      if (!response.ok || !body.success) throw new Error(body.message || 'Could not refresh transactions.');
+      const body = SUPABASE_ENABLED
+        ? await fetchSupabaseTransactions({
+            userId: authUserId,
+            activeModule,
+            range,
+            search,
+            amountSort,
+            sortBy,
+            selectedPerson,
+            status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+            paymentMode: paymentModeFilter,
+          })
+        : await (async () => {
+            const response = await fetch(getTransactionsUrl({
+              activeModule, range, search, amountSort, sortBy, selectedPerson,
+              status: statusFilter === 'overdue' ? 'pending' : statusFilter,
+              paymentMode: paymentModeFilter,
+            }), { credentials: 'include' });
+            const parsed = await response.json();
+            if (!response.ok || !parsed.success) throw new Error(parsed.message || 'Could not refresh transactions.');
+            return parsed;
+          })();
       if (generation !== remoteFetchGeneration.current) return;
       setRecords(normalizeApiRecords(body.records));
       setRemoteSummary(body.summary);
@@ -2598,16 +2719,24 @@ function App() {
     let cursor = null;
     let pageCount = 0;
     do {
-      const response = await fetch(getTransactionsUrl({
-        activeModule: '',
-        range: { from: '', to: '' },
-        search: '',
-        amountSort: '',
-        selectedPerson: null,
-        cursor,
-      }), { credentials: 'include' });
-      const body = await response.json();
-      if (!response.ok || !body.success) throw new Error(body.message || 'Could not export cloud records.');
+      const body = SUPABASE_ENABLED
+        ? await fetchSupabaseTransactions({
+            userId: authUserId,
+            offset: Number(cursor) || 0,
+          })
+        : await (async () => {
+            const response = await fetch(getTransactionsUrl({
+              activeModule: '',
+              range: { from: '', to: '' },
+              search: '',
+              amountSort: '',
+              selectedPerson: null,
+              cursor,
+            }), { credentials: 'include' });
+            const parsed = await response.json();
+            if (!response.ok || !parsed.success) throw new Error(parsed.message || 'Could not export cloud records.');
+            return parsed;
+          })();
       allRecords.push(...normalizeApiRecords(body.records));
       cursor = body.nextCursor;
       pageCount += 1;
@@ -2652,15 +2781,20 @@ function App() {
     setRemoteLoading(true);
     const generation = ++remoteFetchGeneration.current;
     try {
-      const response = await fetch(getTransactionsUrl({
-        activeModule: '',
-        range: { from: '', to: '' },
-        search: '',
-        amountSort: '',
-        selectedPerson: null,
-      }), { credentials: 'include' });
-      const body = await response.json();
-      if (!response.ok || !body.success) throw new Error(body.message || 'Could not sync transactions.');
+      const body = SUPABASE_ENABLED
+        ? await fetchSupabaseTransactions({ userId: authUserId })
+        : await (async () => {
+            const response = await fetch(getTransactionsUrl({
+              activeModule: '',
+              range: { from: '', to: '' },
+              search: '',
+              amountSort: '',
+              selectedPerson: null,
+            }), { credentials: 'include' });
+            const parsed = await response.json();
+            if (!response.ok || !parsed.success) throw new Error(parsed.message || 'Could not sync transactions.');
+            return parsed;
+          })();
       if (generation !== remoteFetchGeneration.current) return;
       setRecords(normalizeApiRecords(body.records));
       setRemoteSummary(body.summary);
@@ -2680,22 +2814,34 @@ function App() {
   const loadTrash = async (filters = null, cursor = null, append = false) => {
     requireAuthenticated();
     const generation = ++trashFetchGeneration.current;
-    const params = new URLSearchParams();
-    if (filters) {
-      params.set('limit', String(PAGE_SIZE));
-      if (filters.type) params.set('type', filters.type);
-      if (filters.paymentMode) params.set('paymentMode', filters.paymentMode);
-      if (filters.deletedFrom) params.set('deletedFrom', filters.deletedFrom);
-      if (filters.deletedTo) params.set('deletedTo', filters.deletedTo);
-      if (filters.window) params.set('window', filters.window);
-      if (filters.sort) params.set('sort', filters.sort);
-      if (filters.search?.trim()) params.set('search', filters.search.trim());
-    }
-    if (cursor) params.set('cursor', cursor);
-    const suffix = params.toString();
-    const response = await fetch(`${API_BASE}/api/transactions/trash${suffix ? `?${suffix}` : ''}`, { credentials: 'include' });
-    const body = await response.json();
-    if (!response.ok || !body.success) throw new Error(body.message || 'Could not load recently deleted records.');
+    const body = SUPABASE_ENABLED
+      ? await fetchSupabaseTrash({
+          userId: authUserId,
+          search: filters?.search || '',
+          type: filters?.type || '',
+          from: filters?.deletedFrom || '',
+          to: filters?.deletedTo || '',
+          offset: Number(cursor) || 0,
+        })
+      : await (async () => {
+          const params = new URLSearchParams();
+          if (filters) {
+            params.set('limit', String(PAGE_SIZE));
+            if (filters.type) params.set('type', filters.type);
+            if (filters.paymentMode) params.set('paymentMode', filters.paymentMode);
+            if (filters.deletedFrom) params.set('deletedFrom', filters.deletedFrom);
+            if (filters.deletedTo) params.set('deletedTo', filters.deletedTo);
+            if (filters.window) params.set('window', filters.window);
+            if (filters.sort) params.set('sort', filters.sort);
+            if (filters.search?.trim()) params.set('search', filters.search.trim());
+          }
+          if (cursor) params.set('cursor', cursor);
+          const suffix = params.toString();
+          const response = await fetch(`${API_BASE}/api/transactions/trash${suffix ? `?${suffix}` : ''}`, { credentials: 'include' });
+          const parsed = await response.json();
+          if (!response.ok || !parsed.success) throw new Error(parsed.message || 'Could not load recently deleted records.');
+          return parsed;
+        })();
     if (generation !== trashFetchGeneration.current) return body;
     setDeletedRecords((current) => append ? [...current, ...body.records] : body.records);
     setTrashTotalCount(Number(body.totalCount) || 0);
@@ -2758,6 +2904,9 @@ function App() {
         url: `${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/restore`,
         label: 'Restoring transaction',
         idempotencyKey,
+        execute: SUPABASE_ENABLED
+          ? () => restoreSupabaseTransaction(authUserId, record.id)
+          : undefined,
         init: { method: 'POST' },
         retry: () => restoreDeleted(record, idempotencyKey),
       });
@@ -2798,6 +2947,9 @@ function App() {
         url: `${API_BASE}/api/transactions/${encodeURIComponent(record.id)}/permanent`,
         label: 'Permanently deleting transaction',
         idempotencyKey,
+        execute: SUPABASE_ENABLED
+          ? () => permanentlyDeleteSupabaseTransaction(authUserId, record.id)
+          : undefined,
         init: { method: 'DELETE' },
         retry: () => permanentlyDelete(record, idempotencyKey),
       });
@@ -2819,6 +2971,9 @@ function App() {
       url: `${API_BASE}/api/auth/profile`,
       label: 'Saving profile',
       idempotencyKey,
+      execute: SUPABASE_ENABLED
+        ? () => updateSupabaseProfile(authUserId, details)
+        : undefined,
       init: {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -2952,12 +3107,18 @@ function App() {
     requestNavigationScrollReset();
   };
   const signIn = async ({ email, password }, onVerified) => {
-    const body = await postAuth('login', { email, password });
+    const body = SUPABASE_ENABLED
+      ? await signInWithSupabase({ email, password })
+      : await postAuth('login', { email, password });
     await onVerified?.();
     startAuthenticatedSession(body);
   };
-  const sendOtp = (email, purpose) => postAuth('send-otp', { email, purpose });
-  const verifyOtp = (email, otp, purpose) => postAuth('verify-otp', { email, otp, purpose });
+  const sendOtp = (email, purpose) => SUPABASE_ENABLED
+    ? sendSupabaseOtp(email)
+    : postAuth('send-otp', { email, purpose });
+  const verifyOtp = (email, otp, purpose) => SUPABASE_ENABLED
+    ? verifySupabaseOtp(email, otp)
+    : postAuth('verify-otp', { email, otp, purpose });
   const sendEmailChangeOtp = (email) => {
     requireAuthenticated();
     return postAuth('change-email/send-otp', { email });
@@ -2975,12 +3136,16 @@ function App() {
     flashToast('Sign-in email updated');
   };
   const signUp = async (details, onVerified) => {
-    const body = await postAuth('register', details);
+    const body = SUPABASE_ENABLED
+      ? await completeSupabaseAuthProfile(details)
+      : await postAuth('register', details);
     await onVerified?.();
     startAuthenticatedSession(body);
   };
   const resetPassword = async (details, onVerified) => {
-    const body = await postAuth('reset-password', details);
+    const body = SUPABASE_ENABLED
+      ? await completeSupabaseAuthProfile(details)
+      : await postAuth('reset-password', details);
     await onVerified?.();
     startAuthenticatedSession(body);
   };
@@ -2988,10 +3153,14 @@ function App() {
     closeTransactionSync();
     setIsAuthHydrating(true);
     try {
-      const response = await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok && response.status !== 401) {
-        throw new Error(body.message || 'Could not end the cloud session. Please try again.');
+      if (SUPABASE_ENABLED) {
+        await signOutSupabase();
+      } else {
+        const response = await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'include' });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok && response.status !== 401) {
+          throw new Error(body.message || 'Could not end the cloud session. Please try again.');
+        }
       }
     } catch (error) {
       setIsAuthHydrating(false);
